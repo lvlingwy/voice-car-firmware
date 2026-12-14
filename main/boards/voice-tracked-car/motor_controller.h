@@ -1,0 +1,89 @@
+#ifndef MOTOR_CONTROLLER_H
+#define MOTOR_CONTROLLER_H
+
+#include <cstdint>
+#include <driver/gpio.h>
+#include <driver/ledc.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include "device_state.h"
+
+// 一步动作：左右轮占空比 (-MOTOR_MAX_DUTY ~ +MOTOR_MAX_DUTY) + 持续时间(ms)
+// 正数为前进方向，负数为后退方向，0 为停止
+struct MotionStep {
+    int left;
+    int right;
+    uint32_t duration_ms;
+};
+
+// 一段动作脚本（最多 24 步，用于情绪/唤醒/跳舞序列）
+struct MotionScript {
+    MotionStep steps[24];
+    int count;
+};
+
+// 桌面双轮机器人电机控制器（单例）
+// - 底层：4 路 LEDC PWM 驱动 L9110S，交叉电平控制 N20 电机正反转
+// - 上层：独立 FreeRTOS 任务播放动作脚本，MCP 回调只投递脚本立即返回，
+//         不阻塞 WebSocket 语音通信线程（情绪动作流畅的关键，优于阻塞式方案）
+// - 拟人联动：独立任务轮询对话状态，在 listening/speaking/connecting 边沿
+//         触发小幅动作（说话前倾/聆听摆动/思考轻晃），外部动作执行时自动抑制
+class MotorController {
+public:
+    static MotorController& GetInstance();
+
+    void Initialize();
+
+    // 直接设置左右轮占空比，范围 -MOTOR_MAX_DUTY ~ +MOTOR_MAX_DUTY
+    void SetWheels(int left_duty, int right_duty);
+
+    // 立即停车（两轮 H 桥全部断开，并清空未播放的动作队列）
+    void Stop();
+
+    // 投递一段动作脚本到播放队列（非阻塞）。返回 false 表示队列满。
+    bool PlayScript(const MotionScript& script);
+
+    // 单条动作便捷接口
+    void Move(int left_duty, int right_duty, uint32_t duration_ms);
+
+    // ---- 情绪/状态动画（动作脚本，非阻塞播放）----
+    void WakeUp();      // 唤醒：前后试探 + 原地转圈
+    void Happy();       // 开心：轻快扭动
+    void Sad();         // 悲伤：缓慢后退
+    void Angry();       // 生气：快速冲撞
+    void Curious();     // 好奇：左右张望
+    void Love();        // 亲昵：缓慢靠近+轻摇
+    void Shy();         // 害羞：向后退缩
+    void Dance();       // 跳舞：多段动作序列
+    void Emotion(const char* name);  // 按名称分发动画
+
+    // ---- 对话状态拟人联动 ----
+    // 开启/关闭（默认开启）。关闭后仅保留 MCP 主动动作。
+    void SetStateReaction(bool enabled) { reaction_enabled_ = enabled; }
+    bool IsStateReactionEnabled() const { return reaction_enabled_; }
+
+    // 状态描述（供 self.car.status 工具返回）
+    const char* Status() const;
+
+private:
+    MotorController();
+    ~MotorController();
+
+    void InitPwmChannel(ledc_channel_t channel, gpio_num_t pin);
+    void StopHardware();                       // 只断 H 桥、不动队列（播放任务内部用）
+    void OnStateChanged(DeviceState state);    // 状态边沿 -> 微动作
+    void SuppressStateReaction(uint32_t ms);   // 外部动作后暂时屏蔽联动
+    static void PlayTask(void* arg);
+    static void StateTask(void* arg);
+
+    QueueHandle_t script_queue_;
+    TaskHandle_t  player_task_;
+    TaskHandle_t  state_task_;
+    volatile bool moving_;
+    volatile bool cancel_current_;        // Stop() 时中止当前脚本剩余步骤
+    volatile bool reaction_enabled_;      // 拟人联动总开关
+    TickType_t    external_action_until_; // 外部动作抑制截止 tick
+};
+
+#endif // MOTOR_CONTROLLER_H

@@ -1,0 +1,43 @@
+name: Build Voice Tracked Car
+
+# 专门为「桌面双轮语音机器人」自定义板卡编译固件。
+# 官方 build.yml 会编译全部 171 个板型，太慢；这个只编译我们自己的板卡。
+# 用法：在 Actions 页面手动点 Run workflow，或 push 到本分支自动触发。
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+      - ci/*
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build voice-tracked-car firmware
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Show IDF version
+        shell: bash
+        run: source "$IDF_PATH/export.sh" && idf.py --version
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py voice-tracked-car
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-tracked-car-firmware
+          path: build/merged-binary.bin
+          if-no-files-found: error
