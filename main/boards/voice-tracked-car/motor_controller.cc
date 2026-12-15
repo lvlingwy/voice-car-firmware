@@ -4,6 +4,7 @@
 
 #include <esp_log.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -17,7 +18,8 @@ MotorController& MotorController::GetInstance() {
 MotorController::MotorController()
     : script_queue_(nullptr), player_task_(nullptr), state_task_(nullptr),
       moving_(false), cancel_current_(false), reaction_enabled_(true),
-      external_action_until_(0) {}
+      external_action_until_(0) {
+}
 
 MotorController::~MotorController() {}
 
@@ -33,17 +35,21 @@ void MotorController::InitPwmChannel(ledc_channel_t channel, gpio_num_t pin) {
     ESP_ERROR_CHECK(ledc_channel_config(&ch_cfg));
 }
 
+void MotorController::WriteChannel(ledc_channel_t channel, uint32_t duty) {
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
+}
+
 void MotorController::Initialize() {
-    // LEDC 定时器：5kHz，10 位分辨率（与 qebabe 一致）
     ledc_timer_config_t timer_cfg = {};
     timer_cfg.speed_mode = LEDC_LOW_SPEED_MODE;
-    timer_cfg.duty_resolution = MOTOR_PWM_RESOLUTION;
     timer_cfg.timer_num = LEDC_TIMER_0;
-    timer_cfg.freq_hz = MOTOR_PWM_FREQ_HZ;
     timer_cfg.clk_cfg = LEDC_AUTO_CLK;
+    // TC1508A 兼容 L9110S：5kHz / 10 位，交叉电平控制 N20 正反转
+    timer_cfg.duty_resolution = MOTOR_PWM_RESOLUTION;
+    timer_cfg.freq_hz = MOTOR_PWM_FREQ_HZ;
     ESP_ERROR_CHECK(ledc_timer_config(&timer_cfg));
 
-    // 4 路 PWM：LF/LB/RF/RB 分别对应 CH0~CH3
     InitPwmChannel(LEDC_CHANNEL_0, MOTOR_LF_GPIO);
     InitPwmChannel(LEDC_CHANNEL_1, MOTOR_LB_GPIO);
     InitPwmChannel(LEDC_CHANNEL_2, MOTOR_RF_GPIO);
@@ -55,33 +61,35 @@ void MotorController::Initialize() {
     // 对话状态联动任务：低优先级，仅轮询状态 + 投递微动作脚本
     xTaskCreate(StateTask, "motor_state", 2048, nullptr, 3, &state_task_);
 
-    ESP_LOGI(TAG, "双轮电机就绪 LF=%d LB=%d RF=%d RB=%d (拟人联动=开)",
-             MOTOR_LF_GPIO, MOTOR_LB_GPIO, MOTOR_RF_GPIO, MOTOR_RB_GPIO);
-}
-
-// L9110S 交叉电平：一个电机两根线，一根给 PWM，另一根拉低 => 正转；反之反转；都低 => 停止
-static inline void DriveOne(ledc_channel_t fwd_ch, ledc_channel_t back_ch, int duty) {
-    duty = std::clamp(duty, -MOTOR_MAX_DUTY, MOTOR_MAX_DUTY);
-    if (duty >= 0) {
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, fwd_ch, duty);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, fwd_ch);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, back_ch, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, back_ch);
-    } else {
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, fwd_ch, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, fwd_ch);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, back_ch, -duty);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, back_ch);
-    }
+    ESP_LOGI(TAG, "TC1508A 双轮 N20 就绪 LF=%d LB=%d RF=%d RB=%d 限幅=%d/1023 (拟人联动=开)",
+             MOTOR_LF_GPIO, MOTOR_LB_GPIO, MOTOR_RF_GPIO, MOTOR_RB_GPIO, MOTOR_MAX_DUTY);
 }
 
 void MotorController::SetWheels(int left_duty, int right_duty) {
-    DriveOne(LEDC_CHANNEL_0, LEDC_CHANNEL_1, left_duty);   // 左轮
-    DriveOne(LEDC_CHANNEL_2, LEDC_CHANNEL_3, right_duty);  // 右轮
+    // TC1508A 交叉电平：一根给 PWM、另一根拉低 => 正转；反之反转；都低 => 高阻停止。
+    // 限幅在驱动层做死：无论上层脚本传什么值，占空比都不超过 MOTOR_MAX_DUTY，
+    // 保护 5V N20 不超压（降压正常时等效 2.93V，降压失效窜到 8.4V 时也仅 4.93V）。
+    auto drive_one = [](ledc_channel_t fwd_ch, ledc_channel_t back_ch, int duty) {
+        duty = std::clamp(duty, -MOTOR_MAX_DUTY, MOTOR_MAX_DUTY);
+        if (duty >= 0) {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, fwd_ch, duty);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, fwd_ch);
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, back_ch, 0);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, back_ch);
+        } else {
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, fwd_ch, 0);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, fwd_ch);
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, back_ch, -duty);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, back_ch);
+        }
+    };
+    drive_one(LEDC_CHANNEL_0, LEDC_CHANNEL_1, left_duty);   // 左轮
+    drive_one(LEDC_CHANNEL_2, LEDC_CHANNEL_3, right_duty);  // 右轮
     moving_ = (left_duty != 0 || right_duty != 0);
 }
 
 void MotorController::StopHardware() {
+    // TC1508A 输入全低 => 两路 H 桥高阻，电机自由停止（非刹车）
     ledc_channel_t chs[4] = {LEDC_CHANNEL_0, LEDC_CHANNEL_1, LEDC_CHANNEL_2, LEDC_CHANNEL_3};
     for (auto ch : chs) {
         ledc_set_duty(LEDC_LOW_SPEED_MODE, ch, 0);
@@ -130,7 +138,7 @@ void MotorController::PlayTask(void* arg) {
                 }
             }
             if (!self.cancel_current_) {
-                self.StopHardware();   // 脚本自然播完，只断 H 桥，不清队列
+                self.StopHardware();   // 脚本自然播完，只停车、不清队列
             }
         }
     }

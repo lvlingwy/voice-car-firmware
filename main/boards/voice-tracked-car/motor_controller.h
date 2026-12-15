@@ -7,6 +7,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
+#include "config.h"
 #include "device_state.h"
 
 // 一步动作：左右轮占空比 (-MOTOR_MAX_DUTY ~ +MOTOR_MAX_DUTY) + 持续时间(ms)
@@ -24,7 +25,9 @@ struct MotionScript {
 };
 
 // 桌面双轮机器人电机控制器（单例）
-// - 底层：4 路 LEDC PWM 驱动 L9110S，交叉电平控制 N20 电机正反转
+// - 底层：4 路 5kHz LEDC PWM 驱动 TC1508A 双 H 桥 + 两个 N20 减速电机（差速转向）。
+//         TC1508A 逻辑兼容 L9110S：交叉电平决定正反转，PWM 占空比调速；
+//         占空比已在驱动层限幅到 MOTOR_MAX_DUTY，保护 5V 电机不超压（见 config.h）。
 // - 上层：独立 FreeRTOS 任务播放动作脚本，MCP 回调只投递脚本立即返回，
 //         不阻塞 WebSocket 语音通信线程（情绪动作流畅的关键，优于阻塞式方案）
 // - 拟人联动：独立任务轮询对话状态，在 listening/speaking/connecting 边沿
@@ -71,7 +74,8 @@ private:
     ~MotorController();
 
     void InitPwmChannel(ledc_channel_t channel, gpio_num_t pin);
-    void StopHardware();                       // 只断 H 桥、不动队列（播放任务内部用）
+    void WriteChannel(ledc_channel_t channel, uint32_t duty);  // 统一写占空比
+    void StopHardware();                       // 停车、不动队列（播放任务内部用）
     void OnStateChanged(DeviceState state);    // 状态边沿 -> 微动作
     void SuppressStateReaction(uint32_t ms);   // 外部动作后暂时屏蔽联动
     static void PlayTask(void* arg);
