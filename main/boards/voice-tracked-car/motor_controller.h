@@ -66,6 +66,11 @@ public:
     void SetStateReaction(bool enabled) { reaction_enabled_ = enabled; }
     bool IsStateReactionEnabled() const { return reaction_enabled_; }
 
+    // 状态边沿回调：由板卡层注入，把 listening/speaking/connecting/idle
+    // 转成摄像头从机的头/臂动画。仅在反应联动开启且非抑制期时触发。
+    using StateAnimationCallback = void (*)(DeviceState state);
+    void SetStateAnimationCallback(StateAnimationCallback cb) { state_animation_callback_ = cb; }
+
     // 状态描述（供 self.car.status 工具返回）
     const char* Status() const;
 
@@ -87,6 +92,7 @@ private:
     volatile bool moving_;
     volatile bool cancel_current_;        // Stop() 时中止当前脚本剩余步骤
     volatile bool reaction_enabled_;      // 拟人联动总开关
+    StateAnimationCallback state_animation_callback_ = nullptr;  // 状态->头臂动画回调
     TickType_t    external_action_until_; // 外部动作抑制截止 tick
 };
 

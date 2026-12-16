@@ -171,6 +171,11 @@ void MotorController::OnStateChanged(DeviceState state) {
     }
     cancel_current_ = false;
     PlayScript(s);
+
+    // 同步驱动摄像头从机的头/臂动画（回调由板卡层注入）
+    if (state_animation_callback_ != nullptr) {
+        state_animation_callback_(state);
+    }
 }
 
 // 轮询状态机：仅在状态变化边沿触发，且避开外部动作抑制期

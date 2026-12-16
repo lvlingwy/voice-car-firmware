@@ -108,3 +108,10 @@ bool CameraActions::Celebrate() {
     // 开心：双臂上举
     return Send(90, 160, 160, -1);
 }
+
+bool CameraActions::PlayAnimation(const char* name) {
+    if (name == nullptr || name[0] == '\0') return false;
+    std::string query = std::string("anim=") + name;
+    ESP_LOGI(TAG, "Play animation: %s", name);
+    return GetWithParams(query);
+}

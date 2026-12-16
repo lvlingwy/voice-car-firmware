@@ -35,6 +35,11 @@ public:
     bool LookRight();   // 头部右转张望
     bool Celebrate();   // 开心：双臂上举
 
+    // 播放从机内置的具名动作序列（一条 HTTP 请求，从机本地按时轴逐帧播放）。
+    // name 可选: dance/happy/love/curious/angry/shy/sad/wakeup/listen/speak/think/center
+    // 与底盘脚本时长对齐，实现轮子+头+双臂联动。返回 true 表示从机已接受。
+    bool PlayAnimation(const char* name);
+
     const std::string& ActionUrl() const { return action_url_; }
 
     static int ClampAngle(int a);

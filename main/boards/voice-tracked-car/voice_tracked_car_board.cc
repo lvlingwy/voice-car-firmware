@@ -20,6 +20,20 @@
 
 #define TAG "VoiceTrackedCar"
 
+// 对话状态 -> 摄像头从机头/臂短动画（静态回调，供 MotorController 状态任务调用）
+// 用文件级指针指向板卡单例的 CameraActions；DECLARE_BOARD 保证板卡为单例。
+static CameraActions* g_state_anim_actions = nullptr;
+static void OnStateAnimation(DeviceState state) {
+    if (g_state_anim_actions == nullptr) return;
+    switch (state) {
+        case kDeviceStateListening:   g_state_anim_actions->PlayAnimation("listen");  break;
+        case kDeviceStateSpeaking:    g_state_anim_actions->PlayAnimation("speak");   break;
+        case kDeviceStateConnecting:  g_state_anim_actions->PlayAnimation("think");   break;
+        case kDeviceStateIdle:        g_state_anim_actions->PlayAnimation("center");  break;
+        default: break;  // 配网/升级/激活等不联动
+    }
+}
+
 class VoiceTrackedCarBoard : public WifiBoard {
 private:
     i2c_master_bus_handle_t display_i2c_bus_;
@@ -137,21 +151,14 @@ private:
         MotorController::GetInstance().Move(L, R, duration);
     }
 
-    // 情绪动作：底盘动作 + 从机头/臂姿态联动
-    // 底盘由电机控制器非阻塞脚本播放；头部/手臂经 HTTP 委托给 ESP32-CAM 从机。
+    // 情绪动作：底盘脚本 + 从机头/臂动画序列联动
+    // 底盘由电机控制器非阻塞脚本播放；头/臂经一条 HTTP 交给 ESP32-CAM 从机按时轴播放。
+    // 情绪名与从机动画名一一对应（dance/happy/love/curious/angry/shy/sad/wakeup）。
     void PlayEmotion(const std::string& emotion) {
         MotorController::GetInstance().Emotion(emotion.c_str());
         if (camera_actions_ == nullptr) return;
-        if (emotion == "happy" || emotion == "dance" || emotion == "love") {
-            camera_actions_->Celebrate();     // 开心/跳舞/亲昵：双臂上举
-        } else if (emotion == "curious" || emotion == "wakeup") {
-            camera_actions_->LookLeft();      // 好奇/唤醒：先向左张望（随后由底盘动作配合）
-        } else if (emotion == "shy" || emotion == "sad") {
-            camera_actions_->Center();        // 害羞/悲伤：双臂回收中位
-        } else if (emotion == "angry") {
-            camera_actions_->LookRight();     // 生气：头部转向一侧
-        }
-        // 情绪动作结束后回中位由下一次动作或 greeting 覆盖，避免一直保持夸张姿态
+        camera_actions_->PlayAnimation(emotion.c_str());
+        // 从机动画播完自动回中位；底盘脚本播完自动停车，二者时长已在动画表里对齐。
     }
 
     // ========================================================================
@@ -219,7 +226,8 @@ private:
             "shy(害羞退缩)/dance(跳舞)/wakeup(唤醒打招呼:前后试探+左右张望)。"
             "当用户表达情绪(如'我好开心''我有点难过')、要求'跳舞/表演'，"
             "或被唤醒打招呼时，在合适语境主动调用此工具让机器人用动作回应。"
-            "本工具会同时驱动底盘动作和摄像头从机上的头部转动/手臂动作。",
+            "本工具会让底盘移动与摄像头从机上的头部转动/双臂挥摆同步表演一段完整动画"
+            "（跳舞时轮子前进/转弯，头随转向张望，双臂交替高举挥摆，手舞足蹈）。",
             PropertyList({
                 Property("emotion", kPropertyTypeString),
             }),
@@ -308,7 +316,7 @@ private:
                 return std::string("camera rotation set to ") + std::to_string(deg) + " degrees";
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation)");
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation)；情绪=底盘+头臂动画联动");
     }
 
 public:
@@ -330,6 +338,8 @@ public:
             network_camera_ = new NetworkCamera(url);
             network_camera_->SetRotation(rotation);
             camera_actions_ = new CameraActions(url);  // 头部/手臂/补光灯经从机 HTTP 执行
+            g_state_anim_actions = camera_actions_;    // 供对话状态联动回调使用
+            MotorController::GetInstance().SetStateAnimationCallback(OnStateAnimation);
             ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 动作=%s",
                      url.c_str(), rotation, camera_actions_->ActionUrl().c_str());
         }
