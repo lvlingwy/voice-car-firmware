@@ -1,10 +1,14 @@
 #include "network_camera.h"
 #include "board.h"
 #include "system_info.h"
+#include "jpeg_to_image.h"
+#include "image_to_jpeg.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #define TAG "NetworkCamera"
@@ -68,6 +72,82 @@ bool NetworkCamera::Capture() {
     ESP_LOGI(TAG, "Captured %u bytes in %ld ms from %s",
              (unsigned)jpeg_.size(), (long)((esp_timer_get_time() - start) / 1000),
              capture_url_.c_str());
+
+    // 摄像头板横装时画面会倾斜，按配置顺时针旋转后再上传（rotation=0 时零开销跳过）。
+    if (!RotateFrameIfNeeded()) {
+        ESP_LOGW(TAG, "Rotation failed; uploading original frame");
+    }
+    return true;
+}
+
+void NetworkCamera::SetRotation(int degrees) {
+    if (degrees == 0 || degrees == 90 || degrees == 180 || degrees == 270) {
+        rotation_ = degrees;
+        ESP_LOGI(TAG, "Rotation set to %d degrees", rotation_);
+    } else {
+        ESP_LOGW(TAG, "Ignored invalid rotation %d (only 0/90/180/270)", degrees);
+    }
+}
+
+bool NetworkCamera::RotateFrameIfNeeded() {
+    if (rotation_ == 0 || jpeg_.empty()) {
+        return true;  // 不需要旋转，视为成功
+    }
+
+    uint8_t* rgb = nullptr;
+    size_t rgb_len = 0, width = 0, height = 0, stride = 0;
+    esp_err_t err = jpeg_to_image(jpeg_.data(), jpeg_.size(),
+                                  &rgb, &rgb_len, &width, &height, &stride);
+    if (err != ESP_OK || rgb == nullptr) {
+        ESP_LOGE(TAG, "Decode for rotation failed: 0x%x", (int)err);
+        return false;
+    }
+
+    // jpeg_to_image 输出紧凑 RGB565_LE（stride = width*2，已去掉对齐填充）。
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(rgb);
+    const size_t new_w = (rotation_ == 90 || rotation_ == 270) ? height : width;
+    const size_t new_h = (rotation_ == 90 || rotation_ == 270) ? width : height;
+    const size_t rotated_bytes = new_w * new_h * 2;
+    uint8_t* rotated = static_cast<uint8_t*>(heap_caps_malloc(rotated_bytes, MALLOC_CAP_8BIT));
+    if (rotated == nullptr) {
+        ESP_LOGE(TAG, "Alloc rotated buffer failed (%u bytes)", (unsigned)rotated_bytes);
+        heap_caps_free(rgb);
+        return false;
+    }
+    uint16_t* dst = reinterpret_cast<uint16_t*>(rotated);
+
+    // 逐像素映射到目标坐标（顺时针旋转）。
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            size_t dx, dy;
+            switch (rotation_) {
+                case 90:  dx = height - 1 - y; dy = x;              break;
+                case 180: dx = width  - 1 - x; dy = height - 1 - y; break;
+                case 270: dx = y;              dy = width  - 1 - x; break;
+                default:  dx = x;              dy = y;              break;
+            }
+            dst[dy * new_w + dx] = src[y * width + x];
+        }
+    }
+    heap_caps_free(rgb);
+
+    // 编码回 JPEG（quality 80），替换原始帧。
+    uint8_t* out_jpeg = nullptr;
+    size_t out_len = 0;
+    bool ok = image_to_jpeg(rotated, rotated_bytes,
+                            static_cast<uint16_t>(new_w), static_cast<uint16_t>(new_h),
+                            V4L2_PIX_FMT_RGB565, 80, &out_jpeg, &out_len);
+    heap_caps_free(rotated);
+    if (!ok || out_jpeg == nullptr || out_len == 0) {
+        ESP_LOGE(TAG, "Encode rotated frame failed");
+        free(out_jpeg);
+        return false;
+    }
+
+    jpeg_.assign(out_jpeg, out_jpeg + out_len);
+    free(out_jpeg);  // image_to_jpeg 用 malloc_psram 分配，与 free 配对
+    ESP_LOGI(TAG, "Frame rotated %d°: %ux%u, %u bytes",
+             rotation_, (unsigned)new_w, (unsigned)new_h, (unsigned)jpeg_.size());
     return true;
 }
 

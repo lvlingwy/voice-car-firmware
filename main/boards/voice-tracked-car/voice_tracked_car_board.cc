@@ -10,6 +10,7 @@
 #include "assets/lang_config.h"
 #include "motor_controller.h"
 #include "network_camera.h"
+#include "camera_actions.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -30,6 +31,7 @@ private:
     Button volume_up_button_;
     Button volume_down_button_;
     NetworkCamera* network_camera_ = nullptr;
+    CameraActions* camera_actions_ = nullptr;
 
     void InitializeDisplayI2c() {
         i2c_master_bus_config_t bus_config = {
@@ -135,9 +137,21 @@ private:
         MotorController::GetInstance().Move(L, R, duration);
     }
 
-    // 情绪动作：委托给电机控制器（内部非阻塞脚本播放）
-    static void PlayEmotion(const std::string& emotion) {
+    // 情绪动作：底盘动作 + 从机头/臂姿态联动
+    // 底盘由电机控制器非阻塞脚本播放；头部/手臂经 HTTP 委托给 ESP32-CAM 从机。
+    void PlayEmotion(const std::string& emotion) {
         MotorController::GetInstance().Emotion(emotion.c_str());
+        if (camera_actions_ == nullptr) return;
+        if (emotion == "happy" || emotion == "dance" || emotion == "love") {
+            camera_actions_->Celebrate();     // 开心/跳舞/亲昵：双臂上举
+        } else if (emotion == "curious" || emotion == "wakeup") {
+            camera_actions_->LookLeft();      // 好奇/唤醒：先向左张望（随后由底盘动作配合）
+        } else if (emotion == "shy" || emotion == "sad") {
+            camera_actions_->Center();        // 害羞/悲伤：双臂回收中位
+        } else if (emotion == "angry") {
+            camera_actions_->LookRight();     // 生气：头部转向一侧
+        }
+        // 情绪动作结束后回中位由下一次动作或 greeting 覆盖，避免一直保持夸张姿态
     }
 
     // ========================================================================
@@ -204,11 +218,12 @@ private:
             "sad(低落后退)/angry(生气冲撞)/curious(好奇张望)/love(亲昵靠近)/"
             "shy(害羞退缩)/dance(跳舞)/wakeup(唤醒打招呼:前后试探+左右张望)。"
             "当用户表达情绪(如'我好开心''我有点难过')、要求'跳舞/表演'，"
-            "或被唤醒打招呼时，在合适语境主动调用此工具让机器人用动作回应。",
+            "或被唤醒打招呼时，在合适语境主动调用此工具让机器人用动作回应。"
+            "本工具会同时驱动底盘动作和摄像头从机上的头部转动/手臂动作。",
             PropertyList({
                 Property("emotion", kPropertyTypeString),
             }),
-            [](const PropertyList& p) -> ReturnValue {
+            [this](const PropertyList& p) -> ReturnValue {
                 PlayEmotion(p["emotion"].value<std::string>());
                 return true;
             });
@@ -227,12 +242,73 @@ private:
                     return std::string("invalid url");
                 }
                 network_camera_->SetCaptureUrl(url);
+                camera_actions_->SetCaptureUrl(url);  // 同步更新动作主机地址
                 Settings settings("voice_car", true);
                 settings.SetString("camera_url", url);
                 return std::string("camera url set: ") + url;
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url)");
+        // ---- 头部/手臂舵机（交给 ESP32-CAM 从机执行，主控零 GPIO 占用）----
+        mcp.AddTool(
+            "self.car.head_turn",
+            "转动机器人的头部（摄像头从机上的水平旋转舵机）。angle: 角度 0~180，90 为正中，"
+            "约 30 向左、约 150 向右。用户说'转头/向左看/向右看/抬头看看/扭头'时调用。",
+            PropertyList({
+                Property("angle", kPropertyTypeInteger, 90, 0, 180),
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                bool ok = camera_actions_->Send(p["angle"].value<int>(), -1, -1, -1);
+                return ok ? std::string("head turned") : std::string("head turn failed (check camera IP/power)");
+            });
+
+        mcp.AddTool(
+            "self.car.arm_action",
+            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为 0~180 的角度，90 为中位，"
+            "约 160 抬起、约 20 放下。两个参数分别给左右臂角度；默认 90 中位。"
+            "用户说'抬手/挥手/张开手臂/举手/摆手/抱一下'时调用；打招呼可设 left=160,right=20。",
+            PropertyList({
+                Property("left", kPropertyTypeInteger, 90, 0, 180),
+                Property("right", kPropertyTypeInteger, 90, 0, 180),
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                bool ok = camera_actions_->Send(-1, p["left"].value<int>(), p["right"].value<int>(), -1);
+                return ok ? std::string("arms moved") : std::string("arm action failed (check camera IP/power)");
+            });
+
+        mcp.AddTool(
+            "self.car.set_flash",
+            "打开或关闭摄像头从机的 LED 补光灯（暗光环境拍照/找东西时用）。on=true 开、false 关。"
+            "用户说'开灯/补光/打开手电筒/太暗了/关灯'时调用。",
+            PropertyList({
+                Property("on", kPropertyTypeBoolean),
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                bool on = p["on"].value<bool>();
+                bool ok = camera_actions_->Send(-1, -1, -1, on ? 1 : 0);
+                return ok ? std::string(on ? "flash on" : "flash off") : std::string("flash failed");
+            });
+
+        // ---- 摄像头画面旋转（横装校正，运行时可调、掉电保存）----
+        mcp.AddTool(
+            "self.car.set_camera_rotation",
+            "设置摄像头画面的顺时针旋转角度，只能是 0/90/180/270 之一。"
+            "摄像头板横着装导致画面歪了时调用：画面倒向左就用90，倒向右就用270，完全上下颠倒用180，正常用0。"
+            "设置后立即生效并断电保存，无需重新编译。用户说'画面歪了/把图像转正/旋转摄像头画面'时调用。",
+            PropertyList({
+                Property("degrees", kPropertyTypeInteger, 0, 0, 270),
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                int deg = p["degrees"].value<int>();
+                if (deg != 0 && deg != 90 && deg != 180 && deg != 270) {
+                    return std::string("rotation must be 0/90/180/270");
+                }
+                network_camera_->SetRotation(deg);
+                Settings settings("voice_car", true);
+                settings.SetInt("camera_rotation", deg);
+                return std::string("camera rotation set to ") + std::to_string(deg) + " degrees";
+            });
+
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation)");
     }
 
 public:
@@ -246,12 +322,16 @@ public:
         InitializeButtons();
         MotorController::GetInstance().Initialize();
 
-        // 网络摄像头：URL 存在 NVS，默认取 config.h 的宏；可通过语音工具运行时改，免重编译
+        // 网络摄像头：URL 与旋转角度都存在 NVS，默认取 config.h 的宏；可通过语音工具运行时改，免重编译
         {
             Settings settings("voice_car", false);
             std::string url = settings.GetString("camera_url", NETWORK_CAMERA_URL);
+            int rotation = settings.GetInt("camera_rotation", CAMERA_ROTATION_DEFAULT);
             network_camera_ = new NetworkCamera(url);
-            ESP_LOGI(TAG, "网络摄像头已配置: %s", url.c_str());
+            network_camera_->SetRotation(rotation);
+            camera_actions_ = new CameraActions(url);  // 头部/手臂/补光灯经从机 HTTP 执行
+            ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 动作=%s",
+                     url.c_str(), rotation, camera_actions_->ActionUrl().c_str());
         }
         InitializeTools();
     }

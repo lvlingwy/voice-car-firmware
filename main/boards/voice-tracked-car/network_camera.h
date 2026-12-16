@@ -40,7 +40,15 @@ public:
     bool HasFrame() const { return !jpeg_.empty(); }
     void SetCaptureUrl(const std::string& url) { capture_url_ = url; }
 
+    // 上传前把画面顺时针旋转指定角度，适配摄像头板横装导致的 90° 倾斜。
+    // 仅接受 0 / 90 / 180 / 270，其他值会被忽略（保持当前值）。
+    void SetRotation(int degrees);
+    int  GetRotation() const { return rotation_; }
+
 private:
+    // 把 jpeg_ 原地替换为旋转后的 JPEG；rotation_==0 时直接返回不处理。
+    bool RotateFrameIfNeeded();
+
     std::string capture_url_;
     std::string auth_header_;
     std::string explain_url_;
@@ -48,6 +56,7 @@ private:
     std::vector<uint8_t> jpeg_;   // 最近一帧 JPEG
     bool hmirror_ = false;
     bool vflip_ = false;
+    int  rotation_ = 0;           // 顺时针旋转角度：0/90/180/270
 };
 
 #endif // NETWORK_CAMERA_H
