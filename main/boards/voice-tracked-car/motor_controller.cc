@@ -58,8 +58,10 @@ void MotorController::Initialize() {
 
     script_queue_ = xQueueCreate(8, sizeof(MotionScript));
     xTaskCreate(PlayTask, "motor_play", 2048, nullptr, 5, &player_task_);
-    // 对话状态联动任务：低优先级，仅轮询状态 + 投递微动作脚本
-    xTaskCreate(StateTask, "motor_state", 2048, nullptr, 3, &state_task_);
+    // 对话状态联动任务：低优先级，仅轮询状态 + 投递微动作脚本。
+    // 栈给到 4096 作为防御：状态边沿回调里不要再直接跑 HTTP 之类的重活，
+    // 头/臂动画已改为入队交给 cam_anim 高栈任务执行（见 camera_actions）。
+    xTaskCreate(StateTask, "motor_state", 4096, nullptr, 3, &state_task_);
 
     ESP_LOGI(TAG, "TC1508A 双轮 N20 就绪 LF=%d LB=%d RF=%d RB=%d 限幅=%d/1023 (拟人联动=开)",
              MOTOR_LF_GPIO, MOTOR_LB_GPIO, MOTOR_RF_GPIO, MOTOR_RB_GPIO, MOTOR_MAX_DUTY);

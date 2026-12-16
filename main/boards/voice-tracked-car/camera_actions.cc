@@ -3,11 +3,34 @@
 
 #include <esp_log.h>
 #include <algorithm>
+#include <cstring>
 
 #define TAG "CameraActions"
 
+static const size_t kAnimQueueLen = 8;
+static const size_t kAnimNameSize = 32;
+static const uint32_t kAnimTaskStack = 8192;   // HTTP 客户端需 >4KB，给足 8KB
+static const UBaseType_t kAnimTaskPriority = 3; // 低优先级，不抢音频线程
+
 CameraActions::CameraActions(const std::string& capture_url)
     : action_url_(DeriveActionUrl(capture_url)) {
+    anim_queue_ = xQueueCreate(kAnimQueueLen, kAnimNameSize);
+    if (anim_queue_ != nullptr) {
+        xTaskCreate(AnimTask, "cam_anim", kAnimTaskStack, this, kAnimTaskPriority, &anim_task_);
+    } else {
+        ESP_LOGE(TAG, "动画队列创建失败，具名动画不可用");
+    }
+}
+
+CameraActions::~CameraActions() {
+    if (anim_task_ != nullptr) {
+        vTaskDelete(anim_task_);
+        anim_task_ = nullptr;
+    }
+    if (anim_queue_ != nullptr) {
+        vQueueDelete(anim_queue_);
+        anim_queue_ = nullptr;
+    }
 }
 
 void CameraActions::SetCaptureUrl(const std::string& capture_url) {
@@ -110,6 +133,30 @@ bool CameraActions::Celebrate() {
 }
 
 bool CameraActions::PlayAnimation(const char* name) {
+    if (name == nullptr || name[0] == '\0') return false;
+    if (anim_queue_ == nullptr) return false;
+    char item[kAnimNameSize] = {0};
+    strncpy(item, name, kAnimNameSize - 1);
+    // 非阻塞入队：队列满时丢弃本次短动画，绝不阻塞调用方（尤其是 motor_state 任务）
+    BaseType_t queued = xQueueSend(anim_queue_, item, 0);
+    if (queued != pdTRUE) {
+        ESP_LOGW(TAG, "动画队列已满，丢弃: %s", name);
+        return false;
+    }
+    return true;
+}
+
+void CameraActions::AnimTask(void* arg) {
+    auto* self = static_cast<CameraActions*>(arg);
+    char name[kAnimNameSize];
+    while (true) {
+        if (xQueueReceive(self->anim_queue_, name, portMAX_DELAY) == pdTRUE) {
+            self->PlayAnimationSync(name);
+        }
+    }
+}
+
+bool CameraActions::PlayAnimationSync(const char* name) {
     if (name == nullptr || name[0] == '\0') return false;
     std::string query = std::string("anim=") + name;
     ESP_LOGI(TAG, "Play animation: %s", name);
