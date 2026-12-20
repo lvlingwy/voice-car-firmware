@@ -328,8 +328,9 @@ private:
         // ---- 屏幕显示模式：大脸表情 / 文字 ----
         mcp.AddTool(
             "self.car.face_mode",
-            "切换机器人屏幕的显示模式。face: 显示占满屏幕的大眼睛+嘴表情（会随待机/聆听/说话/眨眼变化）；"
-            "text: 显示文字状态和对话字幕。用户说'切换表情/显示表情/变回文字/显示字幕'时调用。"
+            "切换机器人屏幕的显示模式。face(默认): 智能分层——待机时显示时间+小圆脸+日期+星期，"
+            "唤醒/对话时显示占满屏幕的大眼睛+嘴表情（随聆听/说话/眨眼变化）；"
+            "text: 始终显示文字状态和对话字幕。用户说'切换表情/显示表情/变回文字/显示字幕'时调用。"
             "也可以长按触摸键 2 秒切换。设置掉电保存。",
             PropertyList({
                 Property("mode", kPropertyTypeString),
@@ -352,7 +353,7 @@ private:
                 return std::string("mode must be face/text/toggle");
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation/face_mode)；情绪=底盘+头臂动画联动，屏幕=大脸表情/文字可切换");
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation/face_mode)；情绪=底盘+头臂动画联动，屏幕=待机时间日期星期/唤醒大脸，可切文字");
     }
 
 public:

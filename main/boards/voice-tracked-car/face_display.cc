@@ -5,11 +5,17 @@
 #include <esp_log.h>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <ctime>
 
 #define TAG "FaceDisplay"
 
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+
 // 单色 OLED：lv_color_white() 为点亮像素。脸层用黑底 + 白色眼睛/嘴。
 static inline lv_color_t Ink() { return lv_color_white(); }
+
+static const char* kWeekdays[] = {"日", "一", "二", "三", "四", "五", "六"};
 
 FaceDisplay::FaceDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                          int width, int height, bool mirror_x, bool mirror_y)
@@ -26,13 +32,34 @@ FaceDisplay::~FaceDisplay() {
 }
 
 void FaceDisplay::SetupUI() {
-    // 先让基类把文字 UI 和主题建好（face/text 切换时露出）
+    // 先让基类把文字 UI 和主题建好：顶部 HH:MM 时间 + 左侧机器人小脸（待机时露出）
     OledDisplay::SetupUI();
 
     DisplayLockGuard lock(this);
     auto screen = lv_screen_active();
 
-    // 全屏脸层：不透明黑底，盖在文字 UI 之上；move_foreground 保证在最前
+    // ---------- 待机信息层：右侧叠加"日期 / 星期"两行（时间+小脸仍由底层显示） ----------
+    idle_info_ = lv_obj_create(screen);
+    lv_obj_set_size(idle_info_, 92, 44);
+    lv_obj_set_pos(idle_info_, 34, 17);
+    lv_obj_set_style_bg_opa(idle_info_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(idle_info_, 0, 0);
+    lv_obj_set_style_pad_all(idle_info_, 0, 0);
+    lv_obj_clear_flag(idle_info_, LV_OBJ_FLAG_SCROLLABLE);
+
+    // 不设 text_color：继承 screen 的文字色，与底层时间/小圆脸完全一致
+    // （单色屏该色与背景反相，继承可保证待机时日期星期一定可见）
+    date_label_ = lv_label_create(idle_info_);
+    lv_obj_set_style_text_font(date_label_, &BUILTIN_TEXT_FONT, 0);
+    lv_obj_set_pos(date_label_, 2, 0);
+    lv_label_set_text(date_label_, "");
+
+    week_label_ = lv_label_create(idle_info_);
+    lv_obj_set_style_text_font(week_label_, &BUILTIN_TEXT_FONT, 0);
+    lv_obj_set_pos(week_label_, 2, 22);
+    lv_label_set_text(week_label_, "");
+
+    // ---------- 大脸层：全屏黑底，盖在底层文字 UI 之上（唤醒/对话时显示） ----------
     face_layer_ = lv_obj_create(screen);
     lv_obj_set_size(face_layer_, width_, height_);
     lv_obj_set_pos(face_layer_, 0, 0);
@@ -42,7 +69,7 @@ void FaceDisplay::SetupUI() {
     lv_obj_set_style_pad_all(face_layer_, 0, 0);
     lv_obj_set_style_radius(face_layer_, 0, 0);
     lv_obj_clear_flag(face_layer_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_move_foreground(face_layer_);
+    lv_obj_move_foreground(face_layer_);   // 保证在最前，盖住 idle_info_ 与底层文字
 
     // 两只眼睛（白色圆角矩形，radius 大 => 胶囊/圆）
     auto make_eye = [&](lv_obj_t*& eye, lv_obj_t*& pupil) {
@@ -83,12 +110,12 @@ void FaceDisplay::SetupUI() {
     // 80ms 定时器：轮询状态 + 眨眼 + 嘴动
     anim_timer_ = lv_timer_create(AnimTick, 80, this);
 
-    if (face_mode_) {
-        lv_obj_clear_flag(face_layer_, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(face_layer_, LV_OBJ_FLAG_HIDDEN);
-    }
-    ESP_LOGI(TAG, "大脸表情就绪，默认模式=%s", face_mode_ ? "表情" : "文字");
+    // 首帧：两层都先隐藏，交给 AnimTick 按设备状态决定（避免上电瞬间闪现）
+    ShowFaceLayer(false);
+    lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
+
+    ESP_LOGI(TAG, "分层显示就绪：待机=时间+小脸+日期星期 / 唤醒=大脸；默认模式=%s",
+             face_mode_ ? "表情" : "文字");
 }
 
 bool FaceDisplay::SetEmotion(const char* emotion) {
@@ -103,16 +130,7 @@ bool FaceDisplay::SetEmotion(const char* emotion) {
 void FaceDisplay::SetFaceMode(bool face_mode) {
     if (face_mode_ == face_mode) return;
     face_mode_ = face_mode;
-    {
-        DisplayLockGuard lock(this);
-        if (face_layer_ != nullptr) {
-            if (face_mode_) {
-                lv_obj_clear_flag(face_layer_, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(face_layer_, LV_OBJ_FLAG_HIDDEN);
-            }
-        }
-    }
+    last_state_ = kDeviceStateUnknown;   // 强制下次 tick 重新应用层次
     Settings settings("voice_car", true);
     settings.SetInt("face_mode", face_mode_ ? 1 : 0);
     ESP_LOGI(TAG, "模式切换为 %s", face_mode_ ? "表情" : "文字");
@@ -122,43 +140,92 @@ void FaceDisplay::ToggleFaceMode() {
     SetFaceMode(!face_mode_);
 }
 
+void FaceDisplay::ShowFaceLayer(bool show) {
+    if (face_layer_ == nullptr) return;
+    if (show) {
+        lv_obj_clear_flag(face_layer_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(face_layer_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 void FaceDisplay::AnimTick(lv_timer_t* timer) {
     // LVGL timer 回调运行于 LVGL 任务上下文（已持 port 锁），直接操作对象即可，
     // 不要再加 DisplayLockGuard，否则可能递归加锁（与 lvgl_gif.cc 的 timer 惯例一致）。
     auto* self = static_cast<FaceDisplay*>(lv_timer_get_user_data(timer));
-    if (!self->face_mode_ || self->face_layer_ == nullptr) return;
+    if (self == nullptr) return;
+
+    if (!self->face_mode_) {
+        // 文字模式：两层都不显示，露出纯底层文字界面（时间/字幕）
+        if (self->face_layer_ != nullptr &&
+            !lv_obj_has_flag(self->face_layer_, LV_OBJ_FLAG_HIDDEN)) {
+            self->ShowFaceLayer(false);
+        }
+        if (self->idle_info_ != nullptr &&
+            !lv_obj_has_flag(self->idle_info_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(self->idle_info_, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
     self->ApplyState(Application::GetInstance().GetDeviceState());
 }
 
-void FaceDisplay::DrawFace(int eye_h, int pupil_dx, int pupil_dy, int mouth_w, int mouth_h,
-                           bool show_pupil) {
-    if (eye_l_ == nullptr) return;
+void FaceDisplay::UpdateIdleDate() {
+    if (date_label_ == nullptr || week_label_ == nullptr) return;
 
-    // 眼睛：高度可变（眨眼/眯眼），宽度固定，radius 随高度保持胶囊
-    lv_obj_set_height(eye_l_, eye_h);
-    lv_obj_set_height(eye_r_, eye_h);
-    lv_obj_set_style_radius(eye_l_, eye_h / 2, 0);
-    lv_obj_set_style_radius(eye_r_, eye_h / 2, 0);
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
 
-    // 瞳孔：眼睛内居中 + 偏移；眨眼时隐藏
-    if (show_pupil) {
-        lv_obj_clear_flag(pupil_l_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(pupil_r_, LV_OBJ_FLAG_HIDDEN);
-        int py = (eye_h - 12) / 2 + pupil_dy;
-        lv_obj_set_pos(pupil_l_, 14 + pupil_dx, py);
-        lv_obj_set_pos(pupil_r_, 14 + pupil_dx, py);
-    } else {
-        lv_obj_add_flag(pupil_l_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(pupil_r_, LV_OBJ_FLAG_HIDDEN);
+    // 系统时间未同步（OTA 尚未写 settimeofday）：显示占位，避免 1970 乱日期
+    if (tm_now.tm_year < 2025 - 1900) {
+        if (last_date_day_ != -2) {
+            last_date_day_ = -2;
+            lv_label_set_text(date_label_, "--月--日");
+            lv_label_set_text(week_label_, "星期-");
+        }
+        return;
     }
 
-    // 嘴：宽高可变（说话开合），保持水平居中
-    lv_obj_set_size(mouth_, mouth_w, mouth_h);
-    lv_obj_set_style_radius(mouth_, mouth_h / 2, 0);
-    lv_obj_set_pos(mouth_, (width_ - mouth_w) / 2, 48 - mouth_h / 2);
+    int day_key = tm_now.tm_year * 1000 + tm_now.tm_yday;   // 跨天/首次才重绘
+    if (day_key == last_date_day_) return;
+    last_date_day_ = day_key;
+
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%d月%d日", tm_now.tm_mon + 1, tm_now.tm_mday);
+    lv_label_set_text(date_label_, buf);
+
+    int w = tm_now.tm_wday;
+    if (w < 0 || w > 6) w = 0;
+    snprintf(buf, sizeof(buf), "星期%s", kWeekdays[w]);
+    lv_label_set_text(week_label_, buf);
 }
 
 void FaceDisplay::ApplyState(DeviceState state) {
+    bool idle = (state == kDeviceStateIdle);
+
+    // 设备状态切换时，切换显示层次
+    if (state != last_state_) {
+        last_state_ = state;
+        ShowFaceLayer(!idle);   // 待机隐藏大脸，其余状态显示
+        if (idle_info_ != nullptr) {
+            if (idle) {
+                lv_obj_clear_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
+    if (idle) {
+        // 待机：露出底层时间+小脸，只负责刷新日期/星期（每秒检查、跨天才重绘）
+        UpdateIdleDate();
+        return;
+    }
+
+    // 唤醒/聆听/说话/连接/情绪：全屏大脸
+
     // 眨眼调度：随机 3.6~6.4 秒一次，持续 2 tick（160ms）
     if (--blink_countdown_ <= 0) {
         blink_remaining_ = 2;
@@ -190,8 +257,7 @@ void FaceDisplay::ApplyState(DeviceState state) {
             pupil_dx = ((gaze_phase_ / 4) % 2) ? 5 : -5;
             mouth_w = 18; mouth_h = 4;
             break;
-        case kDeviceStateIdle:
-        default:                      // 待机：睁眼、微笑
+        default:
             eye_h = 34; pupil_dx = 0; mouth_w = 30; mouth_h = 6;
             break;
     }
@@ -218,4 +284,32 @@ void FaceDisplay::ApplyState(DeviceState state) {
     }
 
     DrawFace(eye_h, pupil_dx, pupil_dy, mouth_w, mouth_h, show_pupil);
+}
+
+void FaceDisplay::DrawFace(int eye_h, int pupil_dx, int pupil_dy, int mouth_w, int mouth_h,
+                           bool show_pupil) {
+    if (eye_l_ == nullptr) return;
+
+    // 眼睛：高度可变（眨眼/眯眼），宽度固定，radius 随高度保持胶囊
+    lv_obj_set_height(eye_l_, eye_h);
+    lv_obj_set_height(eye_r_, eye_h);
+    lv_obj_set_style_radius(eye_l_, eye_h / 2, 0);
+    lv_obj_set_style_radius(eye_r_, eye_h / 2, 0);
+
+    // 瞳孔：眼睛内居中 + 偏移；眨眼时隐藏
+    if (show_pupil) {
+        lv_obj_clear_flag(pupil_l_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(pupil_r_, LV_OBJ_FLAG_HIDDEN);
+        int py = (eye_h - 12) / 2 + pupil_dy;
+        lv_obj_set_pos(pupil_l_, 14 + pupil_dx, py);
+        lv_obj_set_pos(pupil_r_, 14 + pupil_dx, py);
+    } else {
+        lv_obj_add_flag(pupil_l_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(pupil_r_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // 嘴：宽高可变（说话开合），保持水平居中
+    lv_obj_set_size(mouth_, mouth_w, mouth_h);
+    lv_obj_set_style_radius(mouth_, mouth_h / 2, 0);
+    lv_obj_set_pos(mouth_, (width_ - mouth_w) / 2, 48 - mouth_h / 2);
 }
