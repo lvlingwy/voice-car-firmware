@@ -11,6 +11,7 @@
 #include "motor_controller.h"
 #include "network_camera.h"
 #include "camera_actions.h"
+#include "face_display.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -40,6 +41,7 @@ private:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
     Display* display_ = nullptr;
+    FaceDisplay* face_display_ = nullptr;   // 大脸表情显示层（表情/文字可切换）
     Button boot_button_;
     Button touch_button_;
     Button volume_up_button_;
@@ -93,8 +95,9 @@ private:
         }
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, false));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
-        display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                   DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        face_display_ = new FaceDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                        DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        display_ = face_display_;
     }
 
     void InitializeButtons() {
@@ -108,6 +111,12 @@ private:
         });
         touch_button_.OnPressDown([this]() { Application::GetInstance().StartListening(); });
         touch_button_.OnPressUp([this]() { Application::GetInstance().StopListening(); });
+        // 长按触摸键（2 秒）：切换"大脸表情 / 文字"显示模式，掉电保存
+        touch_button_.OnLongPress([this]() {
+            if (face_display_ != nullptr) {
+                face_display_->ToggleFaceMode();
+            }
+        });
         volume_up_button_.OnClick([this]() {
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
@@ -316,7 +325,34 @@ private:
                 return std::string("camera rotation set to ") + std::to_string(deg) + " degrees";
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation)；情绪=底盘+头臂动画联动");
+        // ---- 屏幕显示模式：大脸表情 / 文字 ----
+        mcp.AddTool(
+            "self.car.face_mode",
+            "切换机器人屏幕的显示模式。face: 显示占满屏幕的大眼睛+嘴表情（会随待机/聆听/说话/眨眼变化）；"
+            "text: 显示文字状态和对话字幕。用户说'切换表情/显示表情/变回文字/显示字幕'时调用。"
+            "也可以长按触摸键 2 秒切换。设置掉电保存。",
+            PropertyList({
+                Property("mode", kPropertyTypeString),
+            }),
+            [this](const PropertyList& p) -> ReturnValue {
+                std::string mode = p["mode"].value<std::string>();
+                if (face_display_ == nullptr) {
+                    return std::string("face display unavailable");
+                }
+                if (mode == "face") {
+                    face_display_->SetFaceMode(true);
+                    return std::string("face mode on");
+                } else if (mode == "text") {
+                    face_display_->SetFaceMode(false);
+                    return std::string("text mode on");
+                } else if (mode == "toggle") {
+                    face_display_->ToggleFaceMode();
+                    return std::string(face_display_->IsFaceMode() ? "face mode on" : "text mode on");
+                }
+                return std::string("mode must be face/text/toggle");
+            });
+
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation/face_mode)；情绪=底盘+头臂动画联动，屏幕=大脸表情/文字可切换");
     }
 
 public:
