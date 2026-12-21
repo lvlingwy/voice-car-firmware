@@ -69,8 +69,8 @@ void MotorController::Initialize() {
 
 void MotorController::SetWheels(int left_duty, int right_duty) {
     // TC1508A 交叉电平：一根给 PWM、另一根拉低 => 正转；反之反转；都低 => 高阻停止。
-    // 限幅在驱动层做死：无论上层脚本传什么值，占空比都不超过 MOTOR_MAX_DUTY，
-    // 保护 5V N20 不超压（降压正常时等效 2.93V，降压失效窜到 8.4V 时也仅 4.93V）。
+    // 限幅在驱动层做死：无论上层脚本传什么值，占空比都不超过 MOTOR_MAX_DUTY(1000/1023)，
+    // 5V 供电下等效约 4.89V，接近 N20 额定 5V 满速，留 2.2% 余量。
     auto drive_one = [](ledc_channel_t fwd_ch, ledc_channel_t back_ch, int duty) {
         duty = std::clamp(duty, -MOTOR_MAX_DUTY, MOTOR_MAX_DUTY);
         if (duty >= 0) {
