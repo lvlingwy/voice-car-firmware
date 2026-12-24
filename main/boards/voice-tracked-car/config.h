@@ -84,10 +84,16 @@
 #define MOTOR_MAX_DUTY         1000
 
 // 引脚对齐原 L9110S 布局 GPIO12/13/14/21，避开 strapping/USB/PSRAM/音频脚
-#define MOTOR_LF_GPIO   GPIO_NUM_12   // 左电机 INA
-#define MOTOR_LB_GPIO   GPIO_NUM_13   // 左电机 INB
-#define MOTOR_RF_GPIO   GPIO_NUM_14   // 右电机 INC
-#define MOTOR_RB_GPIO   GPIO_NUM_21   // 右电机 IND
+// 【2026-12-24 实机校正】实物左轮接在 TC1508A 的 INC/IND(14/21)，右轮接在 INA/INB(12/13)，
+// 与最初约定左右相反，故按实物交换左右宏，使"左转/右转"与实际一致。
+#define MOTOR_LF_GPIO   GPIO_NUM_14   // 左电机 INC（实物左轮正）
+#define MOTOR_LB_GPIO   GPIO_NUM_21   // 左电机 IND（实物左轮反）
+#define MOTOR_RF_GPIO   GPIO_NUM_12   // 右电机 INA（实物右轮正）
+#define MOTOR_RB_GPIO   GPIO_NUM_13   // 右电机 INB（实物右轮反）
+
+// 左轮机械阻力略大、同占空比下比右轮慢，前进会向左偏；给左轮加占空比补偿。
+// 115 = +15%（如仍偏左可加大到 120~125，如偏右则减小到 105~110）
+#define MOTOR_LEFT_TRIM_PCT  115
 
 // PWM 参数：TC1508A 支持最高 50kHz；5kHz 对 N20 调速平滑、啸叫小，10 位分辨率
 #define MOTOR_PWM_FREQ_HZ      5000
@@ -100,7 +106,7 @@
 //  把下面的 IP 换成你摄像头板实际分到的 IP 即可，主控通过局域网取单帧 JPEG。
 //  CameraWebServer 的 /capture 端点返回单帧 JPEG。
 //  注意：请从机保持免密访问（部分例程默认账号 admin/密码 admin，需关闭）。
-#define NETWORK_CAMERA_URL  "http://192.168.1.50/capture"
+#define NETWORK_CAMERA_URL  "http://192.168.10.110/capture"
 
 // 摄像头板横着装时画面会歪 90°。这里设默认顺时针旋转角度（0/90/180/270）。
 // 只是"出厂默认值"——装机后可喊"把图像转正"让小智现场调，角度存入 NVS 掉电保存，

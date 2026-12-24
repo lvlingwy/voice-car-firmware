@@ -10,14 +10,13 @@
 
 #define TAG "FaceDisplay"
 
-LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
-
 // 单色 OLED：lv_color_white() 为点亮像素。脸层用黑底 + 白色眼睛/嘴。
 static inline lv_color_t Ink() { return lv_color_white(); }
 
-// 当前 BUILTIN_TEXT_FONT=font_noto_sans_basic_14_1 对中文覆盖不全，
-// 待机日期/星期一律用纯 ASCII，避免"月/日/星/四"缺字变成 1224 / 期
-static const char* kWeekdays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+// 星期用中文两字：周一~周日（tm_wday 0=周日）
+// 注意：不要显式指定 BUILTIN_TEXT_FONT(basic 仅 926 字、不含"周/二~六/日")，
+// 让 label 继承 screen 主题字体——Assets 启动时会加载 common 字库(6845 汉字)。
+static const char* kWeekdays[] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
 
 FaceDisplay::FaceDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                          int width, int height, bool mirror_x, bool mirror_y)
@@ -54,12 +53,10 @@ void FaceDisplay::SetupUI() {
     // 不设 text_color：继承 screen 的文字色，与底层时间/小圆脸完全一致
     // （单色屏该色与背景反相，继承可保证待机时日期星期一定可见）
     date_label_ = lv_label_create(idle_info_);
-    lv_obj_set_style_text_font(date_label_, &BUILTIN_TEXT_FONT, 0);
     lv_obj_set_pos(date_label_, 0, 0);
     lv_label_set_text(date_label_, "");
 
     week_label_ = lv_label_create(idle_info_);
-    lv_obj_set_style_text_font(week_label_, &BUILTIN_TEXT_FONT, 0);
     lv_obj_set_pos(week_label_, 0, 19);
     lv_label_set_text(week_label_, "");
 
@@ -187,7 +184,7 @@ void FaceDisplay::UpdateIdleDate() {
         if (last_date_day_ != -2) {
             last_date_day_ = -2;
             lv_label_set_text(date_label_, "--/--");
-            lv_label_set_text(week_label_, "---");
+            lv_label_set_text(week_label_, "周-");
         }
         return;
     }

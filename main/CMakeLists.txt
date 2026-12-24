@@ -1245,6 +1245,7 @@ idf_component_register(SRCS ${SOURCES}
                         bt
                         fatfs
                         xiaozhi-fonts
+                        esp-wifi-connect
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
 

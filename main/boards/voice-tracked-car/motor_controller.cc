@@ -85,8 +85,10 @@ void MotorController::SetWheels(int left_duty, int right_duty) {
             ledc_update_duty(LEDC_LOW_SPEED_MODE, back_ch);
         }
     };
-    drive_one(LEDC_CHANNEL_0, LEDC_CHANNEL_1, left_duty);   // 左轮
-    drive_one(LEDC_CHANNEL_2, LEDC_CHANNEL_3, right_duty);  // 右轮
+    // 左轮机械略慢，按 MOTOR_LEFT_TRIM_PCT 补偿后再限幅（不突破 MOTOR_MAX_DUTY）
+    int left_trimmed = left_duty * MOTOR_LEFT_TRIM_PCT / 100;
+    drive_one(LEDC_CHANNEL_0, LEDC_CHANNEL_1, left_trimmed);  // 左轮
+    drive_one(LEDC_CHANNEL_2, LEDC_CHANNEL_3, right_duty);    // 右轮
     moving_ = (left_duty != 0 || right_duty != 0);
 }
 

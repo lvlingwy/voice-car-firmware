@@ -248,7 +248,7 @@ private:
         // ---- 摄像头地址配置（运行时改 IP，免重新编译固件）----
         mcp.AddTool(
             "self.car.set_camera_url",
-            "设置摄像头从机的取图地址。url 形如 http://192.168.1.50/capture。"
+            "设置摄像头从机的取图地址。url 形如 http://192.168.10.110/capture。"
             "用户说'更换摄像头地址/摄像头IP改成xxx'时调用。设置后立即生效并断电保存。",
             PropertyList({
                 Property("url", kPropertyTypeString),
@@ -274,7 +274,10 @@ private:
                 Property("angle", kPropertyTypeInteger, 90, 0, 180),
             }),
             [this](const PropertyList& p) -> ReturnValue {
-                bool ok = camera_actions_->Send(p["angle"].value<int>(), -1, -1, -1);
+                // 实机舵机安装方向与角度约定相反：对外仍保持 30=左 / 150=右，
+                // 发给从机前取 180-angle 校正（2026-12-24 实测）
+                int angle = 180 - p["angle"].value<int>();
+                bool ok = camera_actions_->Send(angle, -1, -1, -1);
                 return ok ? std::string("head turned") : std::string("head turn failed (check camera IP/power)");
             });
 
@@ -288,7 +291,11 @@ private:
                 Property("right", kPropertyTypeInteger, 90, 0, 180),
             }),
             [this](const PropertyList& p) -> ReturnValue {
-                bool ok = camera_actions_->Send(-1, p["left"].value<int>(), p["right"].value<int>(), -1);
+                // 实机双臂舵机安装方向相反：工具描述仍保持约 160=抬起 / 20=放下，
+                // 发给从机前取 180-angle 校正（2026-12-24 实测）
+                int left = 180 - p["left"].value<int>();
+                int right = 180 - p["right"].value<int>();
+                bool ok = camera_actions_->Send(-1, left, right, -1);
                 return ok ? std::string("arms moved") : std::string("arm action failed (check camera IP/power)");
             });
 
