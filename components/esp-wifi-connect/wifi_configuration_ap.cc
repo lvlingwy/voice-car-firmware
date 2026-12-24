@@ -24,10 +24,6 @@
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
 
-// 桌面双轮机器人配网热点（固定 SSID + WPA2 密码）
-#define VOICE_CAR_AP_SSID  "JYFamily"
-#define VOICE_CAR_AP_PASS  "ThreeFamily@0717"
-
 extern const char index_html_start[] asm("_binary_wifi_configuration_html_start");
 extern const char advanced_js_start[] asm("_binary_wifi_config_group_js_start");
 extern const char done_html_start[] asm("_binary_wifi_configuration_done_html_start");
@@ -125,9 +121,8 @@ std::string WifiConfigurationAp::GetSsid()
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP));
 #endif
     char ssid[32];
-    (void)mac;
-    (void)ssid_prefix_;
-    return std::string(VOICE_CAR_AP_SSID);
+    snprintf(ssid, sizeof(ssid), "%s-%02X%02X", ssid_prefix_.c_str(), mac[4], mac[5]);
+    return std::string(ssid);
 }
 
 std::string WifiConfigurationAp::GetWebServerUrl()
@@ -165,8 +160,7 @@ void WifiConfigurationAp::StartAccessPoint()
     strcpy((char *)wifi_config.ap.ssid, ssid.c_str());
     wifi_config.ap.ssid_len = ssid.length();
     wifi_config.ap.max_connection = 4;
-    wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    snprintf((char *)wifi_config.ap.password, sizeof(wifi_config.ap.password), "%s", VOICE_CAR_AP_PASS);
+    wifi_config.ap.authmode = WIFI_AUTH_OPEN;
 
     // Start the WiFi Access Point
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));

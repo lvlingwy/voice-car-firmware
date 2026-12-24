@@ -34,37 +34,39 @@ FaceDisplay::~FaceDisplay() {
 }
 
 void FaceDisplay::SetupUI() {
-    // 先让基类把文字 UI 和主题建好：顶部 HH:MM 时间 + 正中机器人小脸（待机时露出）
+    // 先让基类把顶栏（左上 WiFi 图标、右上电池图标）和主题建好
     OledDisplay::SetupUI();
 
     DisplayLockGuard lock(this);
     auto screen = lv_screen_active();
 
-    // ---------- 待机信息层：右侧空区叠加"日期 / 星期 / 电量%"三行 ----------
-    // 底层 OledDisplay 的 content_ 用 LV_FLEX_ALIGN_CENTER，小圆脸实际位于屏幕正中
-    // (x≈48~80, y≈20~60)，故信息必须放在 x>=84 的右侧空区，不能压到中央小脸。
-    // 顶栏占 y=0~16，三行从 y=18 起至 y=64，与顶部时间/右上电池图标互不遮挡。
+    // ---------- 待机信息层：y=16~64 两列布局 ----------
+    // 左列：日期 MM/DD + 中文两字星期；右列：时间 HH:MM + 电量百分比
+    // 底层 content_（中央小圆脸）和 status_label_（居中时间）在待机时隐藏，
+    // 顶栏 y=0~16 保留（左上 WiFi 图标、右上框架电池图标）。
     idle_info_ = lv_obj_create(screen);
-    lv_obj_set_size(idle_info_, 44, 46);
-    lv_obj_set_pos(idle_info_, 84, 18);
+    lv_obj_set_size(idle_info_, width_, height_ - 16);
+    lv_obj_set_pos(idle_info_, 0, 16);
     lv_obj_set_style_bg_opa(idle_info_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(idle_info_, 0, 0);
     lv_obj_set_style_pad_all(idle_info_, 0, 0);
     lv_obj_clear_flag(idle_info_, LV_OBJ_FLAG_SCROLLABLE);
 
-    // 不设 text_color：继承 screen 的文字色，与底层时间/小圆脸完全一致
-    // （单色屏该色与背景反相，继承可保证待机时日期星期/电量一定可见）
-    date_label_ = lv_label_create(idle_info_);
-    lv_obj_set_pos(date_label_, 0, 0);
-    lv_label_set_text(date_label_, "");
-
-    week_label_ = lv_label_create(idle_info_);
-    lv_obj_set_pos(week_label_, 0, 15);
-    lv_label_set_text(week_label_, "");
-
-    batt_label_ = lv_label_create(idle_info_);
-    lv_obj_set_pos(batt_label_, 0, 30);
-    lv_label_set_text(batt_label_, "");
+    // 不设 text_color：继承 screen 的文字色（单色屏与背景反相，保证可见）
+    auto make_label = [&](lv_obj_t*& label, int x, int y, int w, bool right) {
+        label = lv_label_create(idle_info_);
+        lv_obj_set_pos(label, x, y);
+        if (w > 0) {
+            lv_obj_set_width(label, w);
+            lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+            if (right) lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_RIGHT, 0);
+        }
+        lv_label_set_text(label, "");
+    };
+    make_label(date_label_,   3,  2, 56, false);   // 左列上：日期
+    make_label(week_label_,   3, 22, 56, false);   // 左列下：星期
+    make_label(clock_label_, 69,  2, 56, true);    // 右列上：时间（右对齐）
+    make_label(batt_label_,  69, 22, 56, true);    // 右列下：电量%（右对齐）
 
     // ---------- 大脸层：全屏黑底，盖在底层文字 UI 之上（唤醒/对话时显示） ----------
     face_layer_ = lv_obj_create(screen);
@@ -121,7 +123,7 @@ void FaceDisplay::SetupUI() {
     ShowFaceLayer(false);
     lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
 
-    ESP_LOGI(TAG, "分层显示就绪：待机=时间+小脸+日期星期电量 / 唤醒=大脸；默认模式=%s",
+    ESP_LOGI(TAG, "分层显示就绪：待机=左日期星期/右时间电量+顶栏电池图标 / 唤醒=大脸；默认模式=%s",
              face_mode_ ? "表情" : "文字");
 }
 
@@ -132,6 +134,15 @@ bool FaceDisplay::SetEmotion(const char* emotion) {
         emotion_[sizeof(emotion_) - 1] = '\0';
     }
     return true;
+}
+
+void FaceDisplay::SetStatus(const char* status) {
+    // 待机时的时间由 idle_info_ 右列绘制，屏蔽框架居中状态栏（含 HH:MM），
+    // 避免顶部中间再出现一个时间；非待机/文字模式保持框架原行为。
+    if (face_mode_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        return;
+    }
+    OledDisplay::SetStatus(status);
 }
 
 void FaceDisplay::SetFaceMode(bool face_mode) {
@@ -172,6 +183,8 @@ void FaceDisplay::AnimTick(lv_timer_t* timer) {
             !lv_obj_has_flag(self->idle_info_, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_add_flag(self->idle_info_, LV_OBJ_FLAG_HIDDEN);
         }
+        if (self->content_ != nullptr) lv_obj_clear_flag(self->content_, LV_OBJ_FLAG_HIDDEN);
+        if (self->status_label_ != nullptr) lv_obj_clear_flag(self->status_label_, LV_OBJ_FLAG_HIDDEN);
         return;
     }
 
@@ -190,14 +203,30 @@ void FaceDisplay::UpdateIdleInfo() {
         }
     }
 
-    if (date_label_ == nullptr || week_label_ == nullptr) return;
-
     time_t now = time(NULL);
     struct tm tm_now;
     localtime_r(&now, &tm_now);
+    bool time_synced = (tm_now.tm_year >= 2025 - 1900);
+
+    // 右列上：时间 HH:MM（跨分钟才重绘）
+    int min_key = tm_now.tm_hour * 60 + tm_now.tm_min;
+    if (min_key != last_clock_min_) {
+        last_clock_min_ = min_key;
+        if (clock_label_ != nullptr) {
+            char buf[12];
+            if (time_synced) {
+                snprintf(buf, sizeof(buf), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+            } else {
+                snprintf(buf, sizeof(buf), "--:--");
+            }
+            lv_label_set_text(clock_label_, buf);
+        }
+    }
+
+    if (date_label_ == nullptr || week_label_ == nullptr) return;
 
     // 系统时间未同步（OTA 尚未写 settimeofday）：显示占位，避免 1970 乱日期
-    if (tm_now.tm_year < 2025 - 1900) {
+    if (!time_synced) {
         if (last_date_day_ != -2) {
             last_date_day_ = -2;
             lv_label_set_text(date_label_, "--/--");
@@ -233,10 +262,19 @@ void FaceDisplay::ApplyState(DeviceState state) {
                 lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
             }
         }
+        // 待机隐藏底层中央小圆脸与居中状态文字（保留顶栏 WiFi/电池图标）
+        if (content_ != nullptr) {
+            if (idle) lv_obj_add_flag(content_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_clear_flag(content_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (status_label_ != nullptr) {
+            if (idle) lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_clear_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     if (idle) {
-        // 待机：露出底层时间+小脸，刷新右侧日期/星期/电量（每秒检查、按需重绘）
+        // 待机：刷新左列日期/星期与右列时间/电量（按需重绘）
         UpdateIdleInfo();
         return;
     }

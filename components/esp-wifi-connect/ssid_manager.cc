@@ -5,6 +5,10 @@
 #include <nvs_flash.h>
 
 #define TAG "SsidManager"
+
+// 默认家庭 WiFi（Station 自动连接；配网 AP 仍为 Xiaozhi-XXXX 开放热点）
+#define VOICE_CAR_DEFAULT_WIFI_SSID  "JYFamily"
+#define VOICE_CAR_DEFAULT_WIFI_PASS  "ThreeFamily@0717"
 #define NVS_NAMESPACE "wifi"
 #define MAX_WIFI_SSID_COUNT 10
 
@@ -61,6 +65,26 @@ void SsidManager::LoadFromNvs() {
         ssid_list_.push_back({ssid, password, channel});
     }
     nvs_close(nvs_handle);
+
+    // 注入默认家庭 WiFi 作为 Station 后备凭据（仅内存，不写 NVS）：
+    //  - NVS 无凭据时成为唯一网络，刷机后直接自动联网，不再进配网模式；
+    //  - 已保存其他网络时作为后备，不抢占用户后续配网保存的 SSID；
+    //  - 若已保存同名 SSID，用固件内置密码纠正可能输错的旧密码。
+    bool has_default = false;
+    for (auto& item : ssid_list_) {
+        if (item.ssid == VOICE_CAR_DEFAULT_WIFI_SSID) {
+            if (item.password != VOICE_CAR_DEFAULT_WIFI_PASS) {
+                item.password = VOICE_CAR_DEFAULT_WIFI_PASS;
+                ESP_LOGI(TAG, "Updated password of default station SSID");
+            }
+            has_default = true;
+            break;
+        }
+    }
+    if (!has_default) {
+        ESP_LOGI(TAG, "Append default station SSID: %s", VOICE_CAR_DEFAULT_WIFI_SSID);
+        ssid_list_.push_back({VOICE_CAR_DEFAULT_WIFI_SSID, VOICE_CAR_DEFAULT_WIFI_PASS, 0});
+    }
 }
 
 void SsidManager::SaveToNvs() {
