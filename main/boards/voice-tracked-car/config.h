@@ -2,6 +2,7 @@
 #define _BOARD_CONFIG_H_
 
 #include <driver/gpio.h>
+#include <esp_adc/adc_oneshot.h>
 
 /*
  * ============================================================================
@@ -116,5 +117,21 @@
 
 // 如果无法改板子 IP，也可在路由器里给摄像头板绑定固定 IP（DHCP 静态分配），
 // 避免重启后 IP 变化导致取图失败。
+
+// ============================================================================
+//  电池电量监测（2S 18650 串联，8.4V 满电）
+// ============================================================================
+//  采样点：总开关 K1 之后、两路 5V/4A 降压之前的 8.4V 母线（绝不能接降压后 5V）
+//  分压：R1=100k 上拉到 8.4V，R2=47k 下拉到 GND，ADC 节点并 0.1µF 到 GND
+//  主控脚：GPIO2 = ADC1_CH1（开 WiFi 后 ADC2 不可用，必须用 ADC1）
+//  满电 8.40V → 2.69V，亏电 6.60V → 2.11V，分压静态电流约 57µA
+//  若万用表实测有偏差，调 BATTERY_ADC_CAL_FACTOR 校准（默认 1.0）
+#define BATTERY_ADC_UNIT        ADC_UNIT_1
+#define BATTERY_ADC_CHANNEL     ADC_CHANNEL_1       // GPIO2
+#define BATTERY_DIVIDER_UP      100000.0f
+#define BATTERY_DIVIDER_DOWN    47000.0f
+#define BATTERY_ADC_CAL_FACTOR  1.0f
+#define BATTERY_LOW_VOLTAGE_V   6.90f               // 约 12%，触发低电量弹窗 + 语音提醒
+#define BATTERY_LOW_RELEASE_V   7.10f               // 回差，防止临界点反复播报
 
 #endif // _BOARD_CONFIG_H_

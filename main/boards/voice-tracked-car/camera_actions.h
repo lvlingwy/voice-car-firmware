@@ -11,7 +11,7 @@
 // 从机固件（CameraServoSlave.ino）暴露：
 //   GET /action?head=&left=&right=&led=
 //   GET /action?anim=<name>
-// 本类负责从 NETWORK_CAMERA_URL（形如 http://192.168.1.50/capture）派生出主机地址，
+// 本类负责从 NETWORK_CAMERA_URL（形如 http://192.168.10.110/capture）派生出主机地址，
 // 再拼接 /action 路径。舵机角度语义：0~180，90 为中位（具体机械装配由用户定义）。
 //
 // 【重要】HTTP 客户端 esp_http_client 很吃栈（实测需 >4KB），绝不能在 2KB 的
@@ -51,7 +51,7 @@ public:
     static int ClampAngle(int a);
 
 private:
-    std::string action_url_;   // 例如 http://192.168.1.50/action
+    std::string action_url_;   // 例如 http://192.168.10.110/action
     QueueHandle_t anim_queue_ = nullptr;
     TaskHandle_t  anim_task_  = nullptr;
 

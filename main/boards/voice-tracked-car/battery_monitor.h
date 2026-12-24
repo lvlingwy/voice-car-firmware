@@ -1,0 +1,39 @@
+#ifndef _BATTERY_MONITOR_H_
+#define _BATTERY_MONITOR_H_
+
+#include <cstdint>
+#include <esp_adc/adc_oneshot.h>
+#include "config.h"
+
+// 2S 18650 串联电池电量监测（电阻分压 + ADC1）
+// 采样点：总开关 K1 之后、两路 5V/4A 降压之前的 8.4V 母线
+// 分压：BATTERY_DIVIDER_UP(100k) 上拉、BATTERY_DIVIDER_DOWN(47k) 下拉，ADC 节点并 0.1uF 到 GND
+// 主控脚：GPIO2 = ADC1_CH1（WiFi 工作时 ADC2 不可用，必须用 ADC1）
+class BatteryMonitor {
+public:
+    static BatteryMonitor& GetInstance();
+
+    void Initialize();
+    uint8_t GetLevel();       // 真实电量百分比 0~100
+    float GetVoltage();       // 电池侧电压（V）
+    bool IsLow();             // 低于 BATTERY_LOW_VOLTAGE_V 且未回差释放
+    bool IsReady() const { return initialized_; }
+
+private:
+    BatteryMonitor() = default;
+    BatteryMonitor(const BatteryMonitor&) = delete;
+    BatteryMonitor& operator=(const BatteryMonitor&) = delete;
+
+    adc_oneshot_unit_handle_t adc_handle_ = nullptr;
+    volatile bool initialized_ = false;
+    volatile float voltage_ = 8.4f;
+    volatile uint8_t level_ = 100;
+    volatile bool low_ = false;
+    volatile int64_t last_update_us_ = 0;
+    bool logged_low_ = false;
+
+    void Refresh();
+    static uint8_t VoltageToLevel(float v);
+};
+
+#endif // _BATTERY_MONITOR_H_

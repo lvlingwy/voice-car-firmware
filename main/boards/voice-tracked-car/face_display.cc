@@ -1,5 +1,6 @@
 #include "face_display.h"
 #include "application.h"
+#include "battery_monitor.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -39,26 +40,31 @@ void FaceDisplay::SetupUI() {
     DisplayLockGuard lock(this);
     auto screen = lv_screen_active();
 
-    // ---------- 待机信息层：右侧空区叠加"日期 / 星期"两行 ----------
+    // ---------- 待机信息层：右侧空区叠加"日期 / 星期 / 电量%"三行 ----------
     // 底层 OledDisplay 的 content_ 用 LV_FLEX_ALIGN_CENTER，小圆脸实际位于屏幕正中
-    // (x≈48~80, y≈20~60)，故日期星期必须放在 x>=84 的右侧空区，不能压到中央小脸。
+    // (x≈48~80, y≈20~60)，故信息必须放在 x>=84 的右侧空区，不能压到中央小脸。
+    // 顶栏占 y=0~16，三行从 y=18 起至 y=64，与顶部时间/右上电池图标互不遮挡。
     idle_info_ = lv_obj_create(screen);
-    lv_obj_set_size(idle_info_, 44, 38);
-    lv_obj_set_pos(idle_info_, 84, 22);
+    lv_obj_set_size(idle_info_, 44, 46);
+    lv_obj_set_pos(idle_info_, 84, 18);
     lv_obj_set_style_bg_opa(idle_info_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(idle_info_, 0, 0);
     lv_obj_set_style_pad_all(idle_info_, 0, 0);
     lv_obj_clear_flag(idle_info_, LV_OBJ_FLAG_SCROLLABLE);
 
     // 不设 text_color：继承 screen 的文字色，与底层时间/小圆脸完全一致
-    // （单色屏该色与背景反相，继承可保证待机时日期星期一定可见）
+    // （单色屏该色与背景反相，继承可保证待机时日期星期/电量一定可见）
     date_label_ = lv_label_create(idle_info_);
     lv_obj_set_pos(date_label_, 0, 0);
     lv_label_set_text(date_label_, "");
 
     week_label_ = lv_label_create(idle_info_);
-    lv_obj_set_pos(week_label_, 0, 19);
+    lv_obj_set_pos(week_label_, 0, 15);
     lv_label_set_text(week_label_, "");
+
+    batt_label_ = lv_label_create(idle_info_);
+    lv_obj_set_pos(batt_label_, 0, 30);
+    lv_label_set_text(batt_label_, "");
 
     // ---------- 大脸层：全屏黑底，盖在底层文字 UI 之上（唤醒/对话时显示） ----------
     face_layer_ = lv_obj_create(screen);
@@ -115,7 +121,7 @@ void FaceDisplay::SetupUI() {
     ShowFaceLayer(false);
     lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
 
-    ESP_LOGI(TAG, "分层显示就绪：待机=时间+小脸+日期星期 / 唤醒=大脸；默认模式=%s",
+    ESP_LOGI(TAG, "分层显示就绪：待机=时间+小脸+日期星期电量 / 唤醒=大脸；默认模式=%s",
              face_mode_ ? "表情" : "文字");
 }
 
@@ -172,7 +178,18 @@ void FaceDisplay::AnimTick(lv_timer_t* timer) {
     self->ApplyState(Application::GetInstance().GetDeviceState());
 }
 
-void FaceDisplay::UpdateIdleDate() {
+void FaceDisplay::UpdateIdleInfo() {
+    // 电量百分比：BatteryMonitor 内部 2 秒节流采样，仅百分比变化时重绘
+    int pct = BatteryMonitor::GetInstance().GetLevel();
+    if (pct != last_battery_pct_) {
+        last_battery_pct_ = pct;
+        if (batt_label_ != nullptr) {
+            char buf[12];
+            snprintf(buf, sizeof(buf), "%d%%", pct);
+            lv_label_set_text(batt_label_, buf);
+        }
+    }
+
     if (date_label_ == nullptr || week_label_ == nullptr) return;
 
     time_t now = time(NULL);
@@ -219,8 +236,8 @@ void FaceDisplay::ApplyState(DeviceState state) {
     }
 
     if (idle) {
-        // 待机：露出底层时间+小脸，只负责刷新日期/星期（每秒检查、跨天才重绘）
-        UpdateIdleDate();
+        // 待机：露出底层时间+小脸，刷新右侧日期/星期/电量（每秒检查、按需重绘）
+        UpdateIdleInfo();
         return;
     }
 

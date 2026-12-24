@@ -19,7 +19,7 @@
 // 大模型会像使用本地摄像头一样使用它，语音问"看看前面是什么"即可触发。
 class NetworkCamera : public Camera {
 public:
-    // capture_url: 从机单帧 JPEG 地址，例如 http://192.168.1.50/capture
+    // capture_url: 从机单帧 JPEG 地址，例如 http://192.168.10.110/capture
     // user/pass: CameraWebServer 的 HTTP Basic 认证（默认 admin/admin，留空则不发送）
     NetworkCamera(const std::string& capture_url,
                   const std::string& user = "",

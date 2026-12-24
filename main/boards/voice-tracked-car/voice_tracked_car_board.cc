@@ -12,6 +12,7 @@
 #include "network_camera.h"
 #include "camera_actions.h"
 #include "face_display.h"
+#include "battery_monitor.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -373,6 +374,7 @@ public:
         InitializeDisplay();
         InitializeButtons();
         MotorController::GetInstance().Initialize();
+        BatteryMonitor::GetInstance().Initialize();
 
         // 网络摄像头：URL 与旋转角度都存在 NVS，默认取 config.h 的宏；可通过语音工具运行时改，免重编译
         {
@@ -416,6 +418,18 @@ public:
     // 返回网络摄像头对象 -> 小智会自动注册 self.camera.take_photo 工具
     virtual Camera* GetCamera() override {
         return network_camera_;
+    }
+
+    // 电池电量上报：框架据此自动绘制右上角图标、低电量弹窗与语音提示，
+    // 并让 self.get_device_status 向大模型报告电量（可语音问"还有多少电"）。
+    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+        auto& bat = BatteryMonitor::GetInstance();
+        // 低于阈值时向框架报告 0%，触发"需要充电"弹窗 + 内置 OGG_LOW_BATTERY 语音；
+        // 待机右侧百分比仍由 BatteryMonitor::GetLevel() 显示真实值，避免显示 0% 误导。
+        level = bat.IsLow() ? 0 : bat.GetLevel();
+        charging = false;     // 2S 保护板无充电检测脚
+        discharging = true;
+        return true;
     }
 };
 
