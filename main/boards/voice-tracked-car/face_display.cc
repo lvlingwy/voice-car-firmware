@@ -15,7 +15,9 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 // 单色 OLED：lv_color_white() 为点亮像素。脸层用黑底 + 白色眼睛/嘴。
 static inline lv_color_t Ink() { return lv_color_white(); }
 
-static const char* kWeekdays[] = {"日", "一", "二", "三", "四", "五", "六"};
+// 当前 BUILTIN_TEXT_FONT=font_noto_sans_basic_14_1 对中文覆盖不全，
+// 待机日期/星期一律用纯 ASCII，避免"月/日/星/四"缺字变成 1224 / 期
+static const char* kWeekdays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
 
 FaceDisplay::FaceDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                          int width, int height, bool mirror_x, bool mirror_y)
@@ -32,16 +34,18 @@ FaceDisplay::~FaceDisplay() {
 }
 
 void FaceDisplay::SetupUI() {
-    // 先让基类把文字 UI 和主题建好：顶部 HH:MM 时间 + 左侧机器人小脸（待机时露出）
+    // 先让基类把文字 UI 和主题建好：顶部 HH:MM 时间 + 正中机器人小脸（待机时露出）
     OledDisplay::SetupUI();
 
     DisplayLockGuard lock(this);
     auto screen = lv_screen_active();
 
-    // ---------- 待机信息层：右侧叠加"日期 / 星期"两行（时间+小脸仍由底层显示） ----------
+    // ---------- 待机信息层：右侧空区叠加"日期 / 星期"两行 ----------
+    // 底层 OledDisplay 的 content_ 用 LV_FLEX_ALIGN_CENTER，小圆脸实际位于屏幕正中
+    // (x≈48~80, y≈20~60)，故日期星期必须放在 x>=84 的右侧空区，不能压到中央小脸。
     idle_info_ = lv_obj_create(screen);
-    lv_obj_set_size(idle_info_, 92, 44);
-    lv_obj_set_pos(idle_info_, 34, 17);
+    lv_obj_set_size(idle_info_, 44, 38);
+    lv_obj_set_pos(idle_info_, 84, 22);
     lv_obj_set_style_bg_opa(idle_info_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(idle_info_, 0, 0);
     lv_obj_set_style_pad_all(idle_info_, 0, 0);
@@ -51,12 +55,12 @@ void FaceDisplay::SetupUI() {
     // （单色屏该色与背景反相，继承可保证待机时日期星期一定可见）
     date_label_ = lv_label_create(idle_info_);
     lv_obj_set_style_text_font(date_label_, &BUILTIN_TEXT_FONT, 0);
-    lv_obj_set_pos(date_label_, 2, 0);
+    lv_obj_set_pos(date_label_, 0, 0);
     lv_label_set_text(date_label_, "");
 
     week_label_ = lv_label_create(idle_info_);
     lv_obj_set_style_text_font(week_label_, &BUILTIN_TEXT_FONT, 0);
-    lv_obj_set_pos(week_label_, 2, 22);
+    lv_obj_set_pos(week_label_, 0, 19);
     lv_label_set_text(week_label_, "");
 
     // ---------- 大脸层：全屏黑底，盖在底层文字 UI 之上（唤醒/对话时显示） ----------
@@ -182,8 +186,8 @@ void FaceDisplay::UpdateIdleDate() {
     if (tm_now.tm_year < 2025 - 1900) {
         if (last_date_day_ != -2) {
             last_date_day_ = -2;
-            lv_label_set_text(date_label_, "--月--日");
-            lv_label_set_text(week_label_, "星期-");
+            lv_label_set_text(date_label_, "--/--");
+            lv_label_set_text(week_label_, "---");
         }
         return;
     }
@@ -193,13 +197,12 @@ void FaceDisplay::UpdateIdleDate() {
     last_date_day_ = day_key;
 
     char buf[24];
-    snprintf(buf, sizeof(buf), "%d月%d日", tm_now.tm_mon + 1, tm_now.tm_mday);
+    snprintf(buf, sizeof(buf), "%02d/%02d", tm_now.tm_mon + 1, tm_now.tm_mday);
     lv_label_set_text(date_label_, buf);
 
     int w = tm_now.tm_wday;
     if (w < 0 || w > 6) w = 0;
-    snprintf(buf, sizeof(buf), "星期%s", kWeekdays[w]);
-    lv_label_set_text(week_label_, buf);
+    lv_label_set_text(week_label_, kWeekdays[w]);
 }
 
 void FaceDisplay::ApplyState(DeviceState state) {
