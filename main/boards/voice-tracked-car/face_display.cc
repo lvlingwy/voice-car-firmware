@@ -137,9 +137,14 @@ bool FaceDisplay::SetEmotion(const char* emotion) {
 }
 
 void FaceDisplay::SetStatus(const char* status) {
-    // 待机时的时间由 idle_info_ 右列绘制，屏蔽框架居中状态栏（含 HH:MM），
-    // 避免顶部中间再出现一个时间；非待机/文字模式保持框架原行为。
+    // 待机时的时间由 idle_info_ 右列绘制，屏蔽框架居中状态栏（含"待命"/"HH:MM"），
+    // 并顺手清空激活阶段残留的"登录服务器..."，避免状态文字卡住或在切换瞬间闪现。
+    // 非待机/文字模式保持框架原行为。
     if (face_mode_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        DisplayLockGuard lock(this);
+        if (status_label_ != nullptr && lv_label_get_text(status_label_)[0] != '\0') {
+            lv_label_set_text(status_label_, "");
+        }
         return;
     }
     OledDisplay::SetStatus(status);
@@ -262,21 +267,40 @@ void FaceDisplay::ApplyState(DeviceState state) {
 
     // 设备状态切换时，切换显示层次
     if (state != last_state_) {
+        DeviceState prev_state = last_state_;
         last_state_ = state;
         ShowFaceLayer(face);   // 仅唤醒/对话显示大脸；启动与待机都不显示
         if (idle_info_ != nullptr) {
             if (idle) lv_obj_clear_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
             else lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
         }
-        // 待机隐藏底层中央小圆脸与居中状态文字（保留顶栏 WiFi/电池图标）；
+        // 待机隐藏底层中央小圆脸、居中状态文字与"登录服务器..."残留（保留顶栏 WiFi/电池图标）；
         // 启动/配网/激活/通知时露出底层启动界面与状态提示。
         if (content_ != nullptr) {
             if (idle) lv_obj_add_flag(content_, LV_OBJ_FLAG_HIDDEN);
             else lv_obj_clear_flag(content_, LV_OBJ_FLAG_HIDDEN);
         }
         if (status_label_ != nullptr) {
-            if (idle) lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-            else lv_obj_clear_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+            if (idle) {
+                lv_label_set_text(status_label_, "");
+                lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_clear_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        // 系统启动完成（激活/升级结束进入待机）：顶栏短暂提示"已就绪"2.5 秒后自动消失，
+        // 随后停在待机界面，不再显示"登录服务器..."。
+        if (idle && !boot_ready_shown_ &&
+            (prev_state == kDeviceStateActivating || prev_state == kDeviceStateUpgrading)) {
+            boot_ready_shown_ = true;
+            if (notification_label_ != nullptr) {
+                lv_label_set_text(notification_label_, "已就绪");
+                lv_obj_clear_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+                if (notification_timer_ != nullptr) {
+                    esp_timer_stop(notification_timer_);
+                    esp_timer_start_once(notification_timer_, 2500 * 1000);
+                }
+            }
         }
     }
 

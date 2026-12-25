@@ -12,6 +12,7 @@
 //  - 启动/配网/激活/升级/通知：隐藏大脸与待机信息层，露出底层原生启动界面
 //    （顶栏"正在初始化..."/网络提示 + 中央机器人图标），便于看到启动与配网状态。
 //  - 待机 Idle：隐藏底层中央小圆脸(content_)与居中状态文字(status_label_)，
+//    并清空"登录服务器..."等启动残留文字；系统启动完成时顶栏短暂提示"已就绪"2.5 秒。
 //    保留顶栏(左上 WiFi 图标、右上框架电池图标)，叠加两列信息：
 //      左列：日期 MM/DD + 中文两字星期（周一~周日）
 //      右列：时间 HH:MM + 电量百分比（如 85%）
@@ -66,6 +67,7 @@ private:
     int last_clock_min_ = -2;    // 上次刷新时间的"一天中的第几分钟"，跨分钟更新
     int last_battery_pct_ = -1;  // 上次绘制的电量百分比，变化才重绘
     DeviceState last_state_ = kDeviceStateUnknown;
+    bool boot_ready_shown_ = false;  // 本次开机是否已提示过"已就绪"
 
     static void AnimTick(lv_timer_t* timer);
     static bool IsFaceState(DeviceState state);
