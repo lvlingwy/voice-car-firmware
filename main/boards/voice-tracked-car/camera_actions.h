@@ -6,10 +6,11 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
-// 摄像头从机动作客户端：把头部/手臂舵机、补光灯的指令通过局域网 HTTP 发给 ESP32-CAM 从机。
+// 摄像头从机动作客户端：把双臂舵机、补光灯的指令通过局域网 HTTP 发给 ESP32-CAM 从机。
+// 头部舵机已取消，转头/朝向统一由底盘差速转向完成（self.car.head_turn）。
 //
 // 从机固件（CameraServoSlave.ino）暴露：
-//   GET /action?head=&left=&right=&led=
+//   GET /action?left=&right=&led=
 //   GET /action?anim=<name>
 // 本类负责从 NETWORK_CAMERA_URL（形如 http://192.168.10.110/capture）派生出主机地址，
 // 再拼接 /action 路径。舵机角度语义：0~180，90 为中位（具体机械装配由用户定义）。
@@ -29,20 +30,18 @@ public:
     void SetCaptureUrl(const std::string& capture_url);
 
     // 同步发送动作（仅在栈充足的调用上下文使用，如 MCP 回调）。
-    //   head/left/right: 0~180 的角度；传 -1 表示该通道不变（不写入 URL）
+    //   left/right: 0~180 的角度；传 -1 表示该通道不变（不写入 URL）
     //   led: 0 关 / 1 开；传 -1 表示不变
-    bool Send(int head = -1, int left = -1, int right = -1, int led = -1);
+    bool Send(int left = -1, int right = -1, int led = -1);
 
     // 预设姿态（拟人联动用）
-    bool Center();      // 头部居中、双臂回中位
-    bool Greet();       // 打招呼：双臂张开、头部居中
-    bool LookLeft();    // 头部左转张望
-    bool LookRight();   // 头部右转张望
+    bool Center();      // 双臂回中位
+    bool Greet();       // 打招呼：双臂张开
     bool Celebrate();   // 开心：双臂上举
 
     // 异步播放从机内置的具名动作序列：只入队、立即返回，不执行 HTTP。
     // name 可选: dance/happy/love/curious/angry/shy/sad/wakeup/listen/speak/think/center
-    // 从机本地按时轴逐帧播放，与底盘脚本时长对齐，实现轮子+头+双臂联动。
+    // 从机本地按时轴逐帧播放，与底盘脚本时长对齐，实现轮子+双臂联动。
     // 可在 2KB 的 motor_state 任务里安全调用。
     bool PlayAnimation(const char* name);
 

@@ -15,6 +15,7 @@
 #include "battery_monitor.h"
 #include "settings.h"
 
+#include <cstdlib>
 #include <esp_log.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_ops.h>
@@ -22,7 +23,7 @@
 
 #define TAG "VoiceTrackedCar"
 
-// 对话状态 -> 摄像头从机头/臂短动画（静态回调，供 MotorController 状态任务调用）
+// 对话状态 -> 摄像头从机双臂短动画（静态回调，供 MotorController 状态任务调用）
 // 用文件级指针指向板卡单例的 CameraActions；DECLARE_BOARD 保证板卡为单例。
 static CameraActions* g_state_anim_actions = nullptr;
 static void OnStateAnimation(DeviceState state) {
@@ -161,8 +162,8 @@ private:
         MotorController::GetInstance().Move(L, R, duration);
     }
 
-    // 情绪动作：底盘脚本 + 从机头/臂动画序列联动
-    // 底盘由电机控制器非阻塞脚本播放；头/臂经一条 HTTP 交给 ESP32-CAM 从机按时轴播放。
+    // 情绪动作：底盘脚本 + 从机双臂动画序列联动
+    // 底盘由电机控制器非阻塞脚本播放（含转向摆动）；双臂经一条 HTTP 交给 ESP32-CAM 从机按时轴播放。
     // 情绪名与从机动画名一一对应（dance/happy/love/curious/angry/shy/sad/wakeup）。
     void PlayEmotion(const std::string& emotion) {
         MotorController::GetInstance().Emotion(emotion.c_str());
@@ -266,20 +267,29 @@ private:
                 return std::string("camera url set: ") + url;
             });
 
-        // ---- 头部/手臂舵机（交给 ESP32-CAM 从机执行，主控零 GPIO 占用）----
+        // ---- 转向与双臂（头舵机已取消：转向交给底盘，双臂交给 ESP32-CAM 从机）----
         mcp.AddTool(
             "self.car.head_turn",
-            "转动机器人的头部（摄像头从机上的水平旋转舵机）。angle: 角度 0~180，90 为正中，"
-            "约 30 向左、约 150 向右。用户说'转头/向左看/向右看/抬头看看/扭头'时调用。",
+            "转动机器人身体朝向以看向某侧（已取消头部舵机，改为底盘两轮差速原地转向）。"
+            "angle: 0~180，90 为正前，约 30 向左转、约 150 向右转。"
+            "用户说'转头/向左看/向右看/转过来看我/扭头'时调用。无角度闭环，按角度估算转向时长。",
             PropertyList({
                 Property("angle", kPropertyTypeInteger, 90, 0, 180),
             }),
-            [this](const PropertyList& p) -> ReturnValue {
-                // 实机舵机安装方向与角度约定相反：对外仍保持 30=左 / 150=右，
-                // 发给从机前取 180-angle 校正（2026-12-24 实测）
-                int angle = 180 - p["angle"].value<int>();
-                bool ok = camera_actions_->Send(angle, -1, -1, -1);
-                return ok ? std::string("head turned") : std::string("head turn failed (check camera IP/power)");
+            [](const PropertyList& p) -> ReturnValue {
+                int delta = p["angle"].value<int>() - 90;
+                if (delta < -90) delta = -90;
+                if (delta > 90) delta = 90;
+                if (delta == 0) {
+                    MotorController::GetInstance().Stop();
+                    return std::string("body turn: center");
+                }
+                // 约 12ms/度、45% 占空比：30°≈360ms，避免过冲；底盘为开环转向
+                uint32_t duration = (uint32_t)(abs(delta) * 12);
+                if (duration < 150) duration = 150;
+                if (duration > 1200) duration = 1200;
+                BasicMove(delta < 0 ? "left" : "right", 45, duration);
+                return delta < 0 ? std::string("body turned left") : std::string("body turned right");
             });
 
         mcp.AddTool(
@@ -296,7 +306,7 @@ private:
                 // 发给从机前取 180-angle 校正（2026-12-24 实测）
                 int left = 180 - p["left"].value<int>();
                 int right = 180 - p["right"].value<int>();
-                bool ok = camera_actions_->Send(-1, left, right, -1);
+                bool ok = camera_actions_->Send(left, right, -1);
                 return ok ? std::string("arms moved") : std::string("arm action failed (check camera IP/power)");
             });
 
@@ -309,7 +319,7 @@ private:
             }),
             [this](const PropertyList& p) -> ReturnValue {
                 bool on = p["on"].value<bool>();
-                bool ok = camera_actions_->Send(-1, -1, -1, on ? 1 : 0);
+                bool ok = camera_actions_->Send(-1, -1, on ? 1 : 0);
                 return ok ? std::string(on ? "flash on" : "flash off") : std::string("flash failed");
             });
 
@@ -361,7 +371,7 @@ private:
                 return std::string("mode must be face/text/toggle");
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation/face_mode)；情绪=底盘+头臂动画联动，屏幕=待机时间日期星期/唤醒大脸，可切文字");
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation/face_mode)；无头舵机，转头=底盘转向，情绪=底盘+双臂动画联动，屏幕=待机时间日期星期电量/唤醒大脸");
     }
 
 public:

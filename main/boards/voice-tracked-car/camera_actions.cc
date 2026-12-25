@@ -89,7 +89,7 @@ bool CameraActions::GetWithParams(const std::string& query) {
     return ok;
 }
 
-bool CameraActions::Send(int head, int left, int right, int led) {
+bool CameraActions::Send(int left, int right, int led) {
     std::string query;
     auto add = [&query](const char* key, int value) {
         if (value < 0) return;  // -1 = 不变
@@ -98,7 +98,6 @@ bool CameraActions::Send(int head, int left, int right, int led) {
         query += "=";
         query += std::to_string(value);
     };
-    add("head", head >= 0 ? ClampAngle(head) : -1);
     add("left", left >= 0 ? ClampAngle(left) : -1);
     add("right", right >= 0 ? ClampAngle(right) : -1);
     add("led", led >= 0 ? (led ? 1 : 0) : -1);
@@ -111,25 +110,17 @@ bool CameraActions::Send(int head, int left, int right, int led) {
 }
 
 bool CameraActions::Center() {
-    return Send(90, 90, 90, -1);
+    return Send(90, 90, -1);
 }
 
 bool CameraActions::Greet() {
-    // 双臂张开（举到两侧），头居中
-    return Send(90, 160, 20, -1);
-}
-
-bool CameraActions::LookLeft() {
-    return Send(30, -1, -1, -1);
-}
-
-bool CameraActions::LookRight() {
-    return Send(150, -1, -1, -1);
+    // 双臂张开（举到两侧）
+    return Send(160, 20, -1);
 }
 
 bool CameraActions::Celebrate() {
     // 开心：双臂上举
-    return Send(90, 160, 160, -1);
+    return Send(160, 160, -1);
 }
 
 bool CameraActions::PlayAnimation(const char* name) {
