@@ -78,7 +78,7 @@
 //  N20 额定 5V、上限 6V，1.5V→24rpm、6V→96rpm（约 16rpm/V）。
 //  MOTOR_MAX_DUTY=1000 => 满占空比 1000/1023=97.8%。
 //   · 5V 供电时：电机等效 5V×97.8% ≈ 4.89V（额定 5V，留 2.2% 余量），
-//     约 94rpm，43mm 轮约 21.2cm/s，接近满速且不过压；
+//     约 78rpm，43mm 轮约 17.6cm/s，接近满速且不过压；
 //   · 取 1000 而非 1023 是为了在满占空比下仍留一丝余量，避免极限工况。
 //  上层动画的速度值统一用 ±MOTOR_MAX_DUTY 表示满幅，改这个值只改绝对速度，
 //  不改变动作的相对节奏（前进/后退/左右转的比例都不变）。
@@ -133,5 +133,10 @@
 #define BATTERY_ADC_CAL_FACTOR  1.0f
 #define BATTERY_LOW_VOLTAGE_V   6.90f               // 约 12%，触发低电量弹窗 + 语音提醒
 #define BATTERY_LOW_RELEASE_V   7.10f               // 回差，防止临界点反复播报
+
+// 充电检测脚：接 2S Type-C 充电板的 USB-C 输入 5V（经 10k/10k 分压为 2.5V），
+// 与系统共地、内部下拉；插入充电器时为高电平，拔掉为低电平。
+// 未焊这根线时固件按电池电压上升趋势兜底判断，充满静置状态不显示充电图标。
+#define BATTERY_CHARGING_GPIO   GPIO_NUM_8
 
 #endif // _BOARD_CONFIG_H_

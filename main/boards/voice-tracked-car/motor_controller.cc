@@ -85,10 +85,17 @@ void MotorController::SetWheels(int left_duty, int right_duty) {
             ledc_update_duty(LEDC_LOW_SPEED_MODE, back_ch);
         }
     };
+    // 实机方向映射：电机相对车身旋转 180° 安装，双轮同号占空比的实际行进方向与语义相反，
+    // 而差速左右转方向正确。统一做 (-right, -left) 映射后：
+    //   forward(+,+) -> (-,-) 实际前进；backward(-,-) -> (+,+) 实际后退；
+    //   left(-,+) -> (-,+) 保持左转；right(+,-) -> (+,-) 保持右转。
+    // 放在驱动层，BasicMove / head_turn / 情绪脚本 / 对话状态联动全部自动一致。
+    int eff_left = -right_duty;
+    int eff_right = -left_duty;
     // 左轮机械略慢，按 MOTOR_LEFT_TRIM_PCT 补偿后再限幅（不突破 MOTOR_MAX_DUTY）
-    int left_trimmed = left_duty * MOTOR_LEFT_TRIM_PCT / 100;
+    int left_trimmed = eff_left * MOTOR_LEFT_TRIM_PCT / 100;
     drive_one(LEDC_CHANNEL_0, LEDC_CHANNEL_1, left_trimmed);  // 左轮
-    drive_one(LEDC_CHANNEL_2, LEDC_CHANNEL_3, right_duty);    // 右轮
+    drive_one(LEDC_CHANNEL_2, LEDC_CHANNEL_3, eff_right);     // 右轮
     moving_ = (left_duty != 0 || right_duty != 0);
 }
 

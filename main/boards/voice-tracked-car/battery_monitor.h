@@ -17,6 +17,7 @@ public:
     uint8_t GetLevel();       // 真实电量百分比 0~100
     float GetVoltage();       // 电池侧电压（V）
     bool IsLow();             // 低于 BATTERY_LOW_VOLTAGE_V 且未回差释放
+    bool IsCharging();        // 充电检测脚为高或电池电压连续上升
     bool IsReady() const { return initialized_; }
 
 private:
@@ -29,7 +30,12 @@ private:
     volatile float voltage_ = 8.4f;
     volatile uint8_t level_ = 100;
     volatile bool low_ = false;
+    volatile bool charging_ = false;
+    float prev_sample_v_ = 0.0f;
+    int rise_streak_ = 0;
+    int fall_streak_ = 0;
     volatile int64_t last_update_us_ = 0;
+    volatile int64_t last_rise_us_ = 0;
     bool logged_low_ = false;
 
     void Refresh();

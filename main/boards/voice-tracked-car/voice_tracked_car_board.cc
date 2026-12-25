@@ -237,8 +237,8 @@ private:
             "shy(害羞退缩)/dance(跳舞)/wakeup(唤醒打招呼:前后试探+左右张望)。"
             "当用户表达情绪(如'我好开心''我有点难过')、要求'跳舞/表演'，"
             "或被唤醒打招呼时，在合适语境主动调用此工具让机器人用动作回应。"
-            "本工具会让底盘移动与摄像头从机上的头部转动/双臂挥摆同步表演一段完整动画"
-            "（跳舞时轮子前进/转弯，头随转向张望，双臂交替高举挥摆，手舞足蹈）。",
+            "本工具会让底盘移动与摄像头从机上的双臂挥摆同步表演一段完整动画"
+            "（跳舞时轮子前进/转弯，车身随转向摆动，双臂交替高举挥摆，手舞足蹈）。",
             PropertyList({
                 Property("emotion", kPropertyTypeString),
             }),
@@ -267,10 +267,10 @@ private:
                 return std::string("camera url set: ") + url;
             });
 
-        // ---- 转向与双臂（头舵机已取消：转向交给底盘，双臂交给 ESP32-CAM 从机）----
+        // ---- 转向与双臂（转向交给底盘，双臂交给 ESP32-CAM 从机）----
         mcp.AddTool(
             "self.car.head_turn",
-            "转动机器人身体朝向以看向某侧（已取消头部舵机，改为底盘两轮差速原地转向）。"
+            "通过底盘两轮差速原地转向改变机器人身体朝向以看向某侧。"
             "angle: 0~180，90 为正前，约 30 向左转、约 150 向右转。"
             "用户说'转头/向左看/向右看/转过来看我/扭头'时调用。无角度闭环，按角度估算转向时长。",
             PropertyList({
@@ -346,7 +346,7 @@ private:
         // ---- 屏幕显示模式：大脸表情 / 文字 ----
         mcp.AddTool(
             "self.car.face_mode",
-            "切换机器人屏幕的显示模式。face(默认): 智能分层——待机时显示时间+小圆脸+日期+星期，"
+            "切换机器人屏幕的显示模式。face(默认): 智能分层——待机时顶栏显示 WiFi/电池图标，左列日期+星期、右列时间+电量百分比，"
             "唤醒/对话时显示占满屏幕的大眼睛+嘴表情（随聆听/说话/眨眼变化）；"
             "text: 始终显示文字状态和对话字幕。用户说'切换表情/显示表情/变回文字/显示字幕'时调用。"
             "也可以长按触摸键 2 秒切换。设置掉电保存。",
@@ -371,7 +371,7 @@ private:
                 return std::string("mode must be face/text/toggle");
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation/face_mode)；无头舵机，转头=底盘转向，情绪=底盘+双臂动画联动，屏幕=待机时间日期星期电量/唤醒大脸");
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/head_turn/arm_action/set_flash/set_camera_rotation/face_mode)；转向=底盘差速，情绪=底盘+双臂动画联动，屏幕=待机日期星期时间电量/唤醒大脸");
     }
 
 public:
@@ -393,7 +393,7 @@ public:
             int rotation = settings.GetInt("camera_rotation", CAMERA_ROTATION_DEFAULT);
             network_camera_ = new NetworkCamera(url);
             network_camera_->SetRotation(rotation);
-            camera_actions_ = new CameraActions(url);  // 头部/手臂/补光灯经从机 HTTP 执行
+            camera_actions_ = new CameraActions(url);  // 双臂/补光灯经从机 HTTP 执行
             g_state_anim_actions = camera_actions_;    // 供对话状态联动回调使用
             MotorController::GetInstance().SetStateAnimationCallback(OnStateAnimation);
             ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 动作=%s",
@@ -434,11 +434,11 @@ public:
     // 并让 self.get_device_status 向大模型报告电量（可语音问"还有多少电"）。
     virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
         auto& bat = BatteryMonitor::GetInstance();
-        // 低于阈值时向框架报告 0%，触发"需要充电"弹窗 + 内置 OGG_LOW_BATTERY 语音；
-        // 待机右侧百分比仍由 BatteryMonitor::GetLevel() 显示真实值，避免显示 0% 误导。
-        level = bat.IsLow() ? 0 : bat.GetLevel();
-        charging = false;     // 2S 保护板无充电检测脚
-        discharging = true;
+        charging = bat.IsCharging();
+        discharging = !charging;
+        // 未充电且低于阈值时向框架报告 0%，触发"需要充电"弹窗 + 内置 OGG_LOW_BATTERY 语音；
+        // 充电中或待机右侧百分比由 BatteryMonitor::GetLevel() 显示真实值，边充不误报。
+        level = (bat.IsLow() && !charging) ? 0 : bat.GetLevel();
         return true;
     }
 };

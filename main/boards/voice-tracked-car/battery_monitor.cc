@@ -1,6 +1,7 @@
 #include "battery_monitor.h"
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 
 #define TAG "BatteryMonitor"
@@ -54,12 +55,22 @@ void BatteryMonitor::Initialize() {
         return;
     }
 
+    // 充电检测脚：内部下拉，插充电器才为高；未焊检测线时保持低，由电压趋势兜底
+    gpio_config_t chg_cfg = {};
+    chg_cfg.pin_bit_mask = 1ULL << BATTERY_CHARGING_GPIO;
+    chg_cfg.mode = GPIO_MODE_INPUT;
+    chg_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    chg_cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    chg_cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&chg_cfg);
+
     initialized_ = true;
     last_update_us_ = 0;
     Refresh();
-    ESP_LOGI(TAG, "电池监测就绪: ADC1_CH%d, 分压 %.0fk/%.0fk, %.2fV / %u%%",
+    ESP_LOGI(TAG, "电池监测就绪: ADC1_CH%d, 分压 %.0fk/%.0fk, 充电脚 GPIO%d, %.2fV / %u%%",
              BATTERY_ADC_CHANNEL,
              BATTERY_DIVIDER_UP / 1000.0f, BATTERY_DIVIDER_DOWN / 1000.0f,
+             static_cast<int>(BATTERY_CHARGING_GPIO),
              (double)voltage_, (unsigned)level_);
 }
 
@@ -89,15 +100,42 @@ void BatteryMonitor::Refresh() {
     voltage_ = smoothed;
     level_ = VoltageToLevel(smoothed);
 
-    // 低电量滞回：低于阈值触发，回升到释放电压才解除，避免临界点反复播报
-    if (!low_ && smoothed < BATTERY_LOW_VOLTAGE_V) low_ = true;
-    else if (low_ && smoothed > BATTERY_LOW_RELEASE_V) low_ = false;
+    // 充电判定：充电检测脚优先；未焊该线时按电池电压连续上升趋势兜底
+    bool pin_charging = (gpio_get_level(BATTERY_CHARGING_GPIO) == 1);
+    if (prev_sample_v_ > 5.0f) {
+        float delta = bat_v - prev_sample_v_;
+        if (delta > 0.025f) {
+            rise_streak_++;
+            fall_streak_ = 0;
+            last_rise_us_ = now;
+        } else if (delta < -0.015f) {
+            fall_streak_++;
+            rise_streak_ = 0;
+        } else {
+            rise_streak_ = 0;
+            fall_streak_ = 0;
+        }
+    }
+    prev_sample_v_ = bat_v;
+    bool trend_charging = (rise_streak_ >= 2) ||
+                          (charging_ && fall_streak_ == 0 && (now - last_rise_us_) < 60000000LL);
+    charging_ = pin_charging || trend_charging;
 
-    if (low_ && !logged_low_) {
-        logged_low_ = true;
-        ESP_LOGW(TAG, "电量低: %.2fV (%u%%)，请充电", (double)smoothed, (unsigned)level_);
-    } else if (!low_ && logged_low_) {
+    // 充电中不报低电量，避免边充边弹"电量低，请充电"
+    if (charging_) {
+        low_ = false;
         logged_low_ = false;
+    } else {
+        // 低电量滞回：低于阈值触发，回升到释放电压才解除，避免临界点反复播报
+        if (!low_ && smoothed < BATTERY_LOW_VOLTAGE_V) low_ = true;
+        else if (low_ && smoothed > BATTERY_LOW_RELEASE_V) low_ = false;
+
+        if (low_ && !logged_low_) {
+            logged_low_ = true;
+            ESP_LOGW(TAG, "电量低: %.2fV (%u%%)，请充电", (double)smoothed, (unsigned)level_);
+        } else if (!low_ && logged_low_) {
+            logged_low_ = false;
+        }
     }
 }
 
@@ -114,4 +152,9 @@ float BatteryMonitor::GetVoltage() {
 bool BatteryMonitor::IsLow() {
     Refresh();
     return low_;
+}
+
+bool BatteryMonitor::IsCharging() {
+    Refresh();
+    return charging_;
 }
