@@ -68,7 +68,7 @@ void FaceDisplay::SetupUI() {
     make_label(clock_label_, 69,  2, 56, true);    // 右列上：时间（右对齐）
     make_label(batt_label_,  69, 22, 56, true);    // 右列下：电量%（右对齐）
 
-    // ---------- 大脸层：全屏黑底，盖在底层文字 UI 之上（唤醒/对话时显示） ----------
+    // ---------- 大脸层：全屏黑底，盖在底层文字 UI 之上（仅唤醒/对话时显示） ----------
     face_layer_ = lv_obj_create(screen);
     lv_obj_set_size(face_layer_, width_, height_);
     lv_obj_set_pos(face_layer_, 0, 0);
@@ -123,7 +123,7 @@ void FaceDisplay::SetupUI() {
     ShowFaceLayer(false);
     lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
 
-    ESP_LOGI(TAG, "分层显示就绪：待机=左日期星期/右时间电量+顶栏电池图标 / 唤醒=大脸；默认模式=%s",
+    ESP_LOGI(TAG, "分层显示就绪：启动=原生启动界面 / 待机=左日期星期+右时间电量+顶栏电池图标 / 唤醒对话=大脸；默认模式=%s",
              face_mode_ ? "表情" : "文字");
 }
 
@@ -248,21 +248,28 @@ void FaceDisplay::UpdateIdleInfo() {
     lv_label_set_text(week_label_, kWeekdays[w]);
 }
 
+// 只有唤醒后的对话阶段才显示大脸。开机启动/配网/激活/升级/通知等状态
+// 一律露出底层原生启动界面（"正在初始化..."、网络提示与机器人图标）。
+bool FaceDisplay::IsFaceState(DeviceState state) {
+    return state == kDeviceStateConnecting ||
+           state == kDeviceStateListening ||
+           state == kDeviceStateSpeaking;
+}
+
 void FaceDisplay::ApplyState(DeviceState state) {
     bool idle = (state == kDeviceStateIdle);
+    bool face = IsFaceState(state);
 
     // 设备状态切换时，切换显示层次
     if (state != last_state_) {
         last_state_ = state;
-        ShowFaceLayer(!idle);   // 待机隐藏大脸，其余状态显示
+        ShowFaceLayer(face);   // 仅唤醒/对话显示大脸；启动与待机都不显示
         if (idle_info_ != nullptr) {
-            if (idle) {
-                lv_obj_clear_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
-            }
+            if (idle) lv_obj_clear_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
         }
-        // 待机隐藏底层中央小圆脸与居中状态文字（保留顶栏 WiFi/电池图标）
+        // 待机隐藏底层中央小圆脸与居中状态文字（保留顶栏 WiFi/电池图标）；
+        // 启动/配网/激活/通知时露出底层启动界面与状态提示。
         if (content_ != nullptr) {
             if (idle) lv_obj_add_flag(content_, LV_OBJ_FLAG_HIDDEN);
             else lv_obj_clear_flag(content_, LV_OBJ_FLAG_HIDDEN);
@@ -279,7 +286,12 @@ void FaceDisplay::ApplyState(DeviceState state) {
         return;
     }
 
-    // 唤醒/聆听/说话/连接/情绪：全屏大脸
+    if (!face) {
+        // 启动/配网/激活/升级/通知：保持原生启动与提示界面，不绘制大脸
+        return;
+    }
+
+    // 唤醒/连接/聆听/说话：全屏大脸
 
     // 眨眼调度：随机 3.6~6.4 秒一次，持续 2 tick（160ms）
     if (--blink_countdown_ <= 0) {
