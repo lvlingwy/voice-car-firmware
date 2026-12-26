@@ -126,12 +126,12 @@
 //  滤波：ADC 节点并 10µF + 0.1µF 到 GND（RC 低通，抑制电机/舵机启动瞬态）；走线远离电机电源线
 //  主控脚：GPIO2 = ADC1_CH1（开 WiFi 后 ADC2 不可用，必须用 ADC1）
 //  满电 8.40V → 2.69V，亏电 6.60V → 2.11V，分压静态电流约 0.57mA
-//  若万用表实测有偏差，调 BATTERY_ADC_CAL_FACTOR 校准（默认 1.0）
+//  若万用表实测有偏差，调 BATTERY_ADC_CAL_FACTOR 校准（2026-12-26 实测：8.03V/ADC 2.58V 显示 62%，校准 1.026）
 #define BATTERY_ADC_UNIT        ADC_UNIT_1
 #define BATTERY_ADC_CHANNEL     ADC_CHANNEL_1       // GPIO2
 #define BATTERY_DIVIDER_UP      100000.0f
 #define BATTERY_DIVIDER_DOWN    47000.0f
-#define BATTERY_ADC_CAL_FACTOR  1.0f
+#define BATTERY_ADC_CAL_FACTOR  1.026f
 #define BATTERY_LOW_VOLTAGE_V   6.90f               // 约 12%，触发低电量弹窗 + 语音提醒
 #define BATTERY_LOW_RELEASE_V   7.10f               // 回差，防止临界点反复播报
 

@@ -55,6 +55,7 @@ bool NetworkCamera::Capture() {
             return false;
         }
         auto http = network->CreateHttp(5);
+        http->SetTimeout(5000);   // 与 CameraBusLock(6000) 对齐：锁内 HTTP 最多 5s，绝不长时间占锁
         if (!auth_header_.empty()) {
             http->SetHeader("Authorization", auth_header_);
         }

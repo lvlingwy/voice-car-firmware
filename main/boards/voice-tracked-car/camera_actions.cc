@@ -13,6 +13,9 @@ static const size_t kAnimNameSize = 32;
 static const uint32_t kAnimTaskStack = 8192;   // HTTP 客户端需 >4KB，给足 8KB
 static const UBaseType_t kAnimTaskPriority = 3; // 低优先级，不抢音频线程
 static const uint32_t kHttpTimeoutMs = 5000;   // 从机 JPEG 抓帧+发送需要时间，3s 易误超时
+// 注意：CreateHttp(int connect_id) 的参数是连接 ID，不是超时！
+// 真正的 HTTP 超时要用 http->SetTimeout(ms)，否则是默认 30000ms。
+// 持锁期间必须显式设短超时，避免一个卡住的请求把全局总线锁占住几十秒。
 
 SemaphoreHandle_t CameraBusMutex() {
     // C++11 保证函数内静态变量初始化线程安全且只执行一次：
@@ -98,7 +101,8 @@ bool CameraActions::GetWithParams(const std::string& query) {
         ESP_LOGW(TAG, "Camera bus busy, skip action: %s", query.c_str());
         return false;
     }
-    auto http = network->CreateHttp(kHttpTimeoutMs);
+    auto http = network->CreateHttp(3);
+    http->SetTimeout(kHttpTimeoutMs);   // 真正设置 HTTP 超时（毫秒），与锁超时对齐
     auto opened = http->Open("GET", url);
     if (!opened) {
         ESP_LOGW(TAG, "GET action failed: %s", opened.error().ToString().c_str());
