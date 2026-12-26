@@ -198,6 +198,15 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
     if (jpeg_.empty()) {
         return std::unexpected("No frame captured (call Capture first)");
     }
+    // 云端视觉接口 429 限流冷却期：不再发请求，直接告诉模型还要等多久，
+    // 避免模型失败后立刻重试（会继续累加计数、把限流越拖越长）。
+    int64_t now_us = esp_timer_get_time();
+    if (now_us < rate_limit_until_us_) {
+        int remain_s = static_cast<int>((rate_limit_until_us_ - now_us + 999999LL) / 1000000LL);
+        ESP_LOGW(TAG, "Explain skipped: rate-limit cooldown, %d s left", remain_s);
+        return std::unexpected("视觉识别服务限流冷却中，还需约 " + std::to_string(remain_s) +
+                               " 秒才能再次上传，请稍等后再试");
+    }
 
     const std::string boundary = "----ESP32_CAMERA_BOUNDARY";
     std::string head;
@@ -253,9 +262,27 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
 
     auto status_code = http->GetStatusCode();
     if (!status_code || *status_code != 200) {
-        ESP_LOGE(TAG, "Explain upload status: %d", status_code ? *status_code : -1);
+        int code = status_code ? *status_code : -1;
+        if (code == 429) {
+            // 云端限流（Too Many Requests）。优先用响应里的 Retry-After（秒），否则默认 30 秒。
+            int wait_s = 30;
+            std::string ra = http->GetResponseHeader("Retry-After");
+            if (!ra.empty()) {
+                char* end = nullptr;
+                long v = strtol(ra.c_str(), &end, 10);
+                if (end != ra.c_str() && v > 0) wait_s = static_cast<int>(v);
+            }
+            if (wait_s < 5) wait_s = 5;
+            if (wait_s > 600) wait_s = 600;
+            rate_limit_until_us_ = esp_timer_get_time() + static_cast<int64_t>(wait_s) * 1000000LL;
+            http->Close();
+            ESP_LOGW(TAG, "Explain rate limited (429), cooldown %d s", wait_s);
+            return std::unexpected("视觉识别服务限流（HTTP 429，请求太频繁），请约 " +
+                                   std::to_string(wait_s) + " 秒后再让我看");
+        }
+        ESP_LOGE(TAG, "Explain upload status: %d", code);
         http->Close();
-        return std::unexpected("Failed to upload photo");
+        return std::unexpected("Failed to upload photo (HTTP " + std::to_string(code) + ")");
     }
     std::string result = http->ReadAll();
     http->Close();

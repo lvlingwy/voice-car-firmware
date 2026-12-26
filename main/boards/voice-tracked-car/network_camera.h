@@ -3,6 +3,7 @@
 
 #include "camera.h"
 
+#include <cstdint>
 #include <cstddef>
 #include <expected>
 #include <string>
@@ -57,6 +58,7 @@ private:
     bool hmirror_ = false;
     bool vflip_ = false;
     int  rotation_ = 0;           // 顺时针旋转角度：0/90/180/270
+    int64_t rate_limit_until_us_ = 0;  // 429 限流冷却截止时刻（esp_timer 微秒），期间不再请求云端
 };
 
 #endif // NETWORK_CAMERA_H
