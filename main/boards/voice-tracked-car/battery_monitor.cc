@@ -41,6 +41,10 @@ uint8_t BatteryMonitor::VoltageToLevel(float v) {
 void BatteryMonitor::Initialize() {
     if (initialized_) return;
 
+    if (refresh_mutex_ == nullptr) {
+        refresh_mutex_ = xSemaphoreCreateMutex();
+    }
+
     adc_oneshot_unit_init_cfg_t init_config = {
         .unit_id = BATTERY_ADC_UNIT,
         .ulp_mode = ADC_ULP_MODE_DISABLE,
@@ -78,7 +82,15 @@ void BatteryMonitor::Initialize() {
 }
 
 void BatteryMonitor::Refresh() {
-    if (!initialized_ || adc_handle_ == nullptr) return;
+    if (!initialized_ || adc_handle_ == nullptr || refresh_mutex_ == nullptr) return;
+
+    // 非阻塞互斥：LVGL 80ms 定时器、框架电量上报、语音工具可能同时进入 Refresh()，
+    // 而 adc_oneshot_read 与滤波状态不是线程安全的；并发时直接跳过本次刷新（2 秒后再采）。
+    if (xSemaphoreTake(refresh_mutex_, 0) != pdTRUE) return;
+    struct RefreshGuard {
+        SemaphoreHandle_t m;
+        ~RefreshGuard() { if (m != nullptr) xSemaphoreGive(m); }
+    } guard{refresh_mutex_};
 
     int64_t now = esp_timer_get_time();
     if (last_update_us_ != 0 && (now - last_update_us_) < 2000000LL) return;  // 2 秒采样一次

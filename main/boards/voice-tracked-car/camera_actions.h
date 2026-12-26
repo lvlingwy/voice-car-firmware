@@ -15,6 +15,8 @@ class CameraBusLock {
 public:
     explicit CameraBusLock(uint32_t timeout_ms = 5000);
     ~CameraBusLock();
+    CameraBusLock(const CameraBusLock&) = delete;
+    CameraBusLock& operator=(const CameraBusLock&) = delete;
     bool Acquired() const { return acquired_; }
 private:
     bool acquired_ = false;

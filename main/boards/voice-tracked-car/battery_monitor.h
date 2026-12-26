@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <esp_adc/adc_oneshot.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include "config.h"
 
 // 2S 18650 串联电池电量监测（电阻分压 + ADC1）
@@ -26,6 +28,7 @@ private:
     BatteryMonitor& operator=(const BatteryMonitor&) = delete;
 
     adc_oneshot_unit_handle_t adc_handle_ = nullptr;
+    SemaphoreHandle_t refresh_mutex_ = nullptr;   // 保护 ADC 采样与全部滤波状态，防止 LVGL/主循环并发刷新
     volatile bool initialized_ = false;
     volatile float voltage_ = 8.4f;
     volatile uint8_t level_ = 100;

@@ -15,10 +15,9 @@ static const UBaseType_t kAnimTaskPriority = 3; // 低优先级，不抢音频�
 static const uint32_t kHttpTimeoutMs = 5000;   // 从机 JPEG 抓帧+发送需要时间，3s 易误超时
 
 SemaphoreHandle_t CameraBusMutex() {
-    static SemaphoreHandle_t mutex = nullptr;
-    if (mutex == nullptr) {
-        mutex = xSemaphoreCreateMutex();
-    }
+    // C++11 保证函数内静态变量初始化线程安全且只执行一次：
+    // 唤醒瞬间 /action 与 /capture 可能首次并发调用，避免创建出两把锁导致互斥失效。
+    static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
     return mutex;
 }
 
