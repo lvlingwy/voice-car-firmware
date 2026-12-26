@@ -81,11 +81,14 @@ void FaceDisplay::SetupUI() {
     lv_obj_move_foreground(face_layer_);   // 保证在最前，盖住 idle_info_ 与底层文字
 
     // 大脸层右上角电量百分比（唤醒/对话时也能随时看到剩余电量；充电时显示"充XX%"）
+    // 注意：screen 的主题文字色是黑色（配浅底），大脸层底色是纯黑，必须显式设白字，
+    // 否则黑字黑底完全看不见（此前“唤醒不显示电量”的根因）。
     face_batt_label_ = lv_label_create(face_layer_);
-    lv_obj_set_pos(face_batt_label_, 82, 1);
+    lv_obj_set_pos(face_batt_label_, 84, 0);
     lv_obj_set_width(face_batt_label_, 44);
     lv_label_set_long_mode(face_batt_label_, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(face_batt_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_color(face_batt_label_, Ink(), 0);
     lv_label_set_text(face_batt_label_, "");
 
     // 两只眼睛（白色圆角矩形，radius 大 => 胶囊/圆）
@@ -110,8 +113,9 @@ void FaceDisplay::SetupUI() {
     };
     make_eye(eye_l_, pupil_l_);
     make_eye(eye_r_, pupil_r_);
-    lv_obj_set_pos(eye_l_, 16, 14);
-    lv_obj_set_pos(eye_r_, 72, 14);
+    // 眼睛整体下移 3px，让出顶部 0~16 给右上角电量百分比（避免白字压在白眼睛上）
+    lv_obj_set_pos(eye_l_, 16, 17);
+    lv_obj_set_pos(eye_r_, 72, 17);
 
     // 嘴（白色圆角矩形）
     mouth_ = lv_obj_create(face_layer_);
@@ -123,6 +127,9 @@ void FaceDisplay::SetupUI() {
     lv_obj_set_style_radius(mouth_, 4, 0);
     lv_obj_clear_flag(mouth_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(mouth_, 47, 52);
+
+    // 电量标签始终压在最上层（眼睛/嘴在后创建，避免遮挡或白字压在白眼睛上）
+    lv_obj_move_foreground(face_batt_label_);
 
     // 80ms 定时器：轮询状态 + 眨眼 + 嘴动
     anim_timer_ = lv_timer_create(AnimTick, 80, this);

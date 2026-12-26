@@ -20,6 +20,7 @@
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
+#include <esp_system.h>
 
 #define TAG "VoiceTrackedCar"
 
@@ -381,6 +382,21 @@ public:
           touch_button_(TOUCH_BUTTON_GPIO),
           volume_up_button_(VOLUME_UP_BUTTON_GPIO),
           volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
+        // 开机打印上次复位原因：Brownout=电池/供电被拉塌；Panic/WDT=软件异常，接串口一眼区分
+        const char* reset_str = "UNKNOWN";
+        switch (esp_reset_reason()) {
+            case ESP_RST_POWERON:  reset_str = "POWERON(正常上电)"; break;
+            case ESP_RST_SW:       reset_str = "SW(软件重启)"; break;
+            case ESP_RST_PANIC:    reset_str = "PANIC(崩溃复位)"; break;
+            case ESP_RST_INT_WDT:  reset_str = "INT_WDT(中断看门狗)"; break;
+            case ESP_RST_TASK_WDT: reset_str = "TASK_WDT(任务看门狗)"; break;
+            case ESP_RST_WDT:      reset_str = "WDT(看门狗)"; break;
+            case ESP_RST_DEEPSLEEP: reset_str = "DEEPSLEEP(深睡唤醒)"; break;
+            case ESP_RST_BROWNOUT: reset_str = "BROWNOUT(欠压复位)"; break;
+            default: break;
+        }
+        ESP_LOGW(TAG, "上次复位原因: %s", reset_str);
+
         InitializeDisplayI2c();
         InitializeDisplay();
         InitializeButtons();

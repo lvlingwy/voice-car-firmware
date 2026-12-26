@@ -966,6 +966,13 @@ void Application::HandleWakeWordDetectedEvent() {
     } else if (state == kDeviceStateActivating) {
         // Restart the activation check if the wake word is detected during activation
         SetDeviceState(kDeviceStateIdle);
+    } else if (state == kDeviceStateConnecting) {
+        // 唤醒词已触发过一次唤醒，检测模块在触发瞬间自动关掉了 wakenet；
+        // 连接服务器较慢（弱网/云端限流）时设备会停在 Connecting 数秒，
+        // 这期间用户再喊会被静默丢弃，表现为"喊两三遍才有反应"。
+        // 这里把检测重新打开，后续唤醒能立刻被听到，不会再整段失聪。
+        ESP_LOGI(TAG, "Wake word during connecting ignored, re-enable wake word detection");
+        audio_service_.EnableWakeWordDetection(true);
     }
 }
 

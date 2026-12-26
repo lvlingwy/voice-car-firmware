@@ -165,7 +165,8 @@ void MotorController::SuppressStateReaction(uint32_t ms) {
 
 // 对话状态 -> 微动作（幅度约 20% 占空比，桌面宠物只在原地小幅晃动，不会满地跑）
 void MotorController::OnStateChanged(DeviceState state) {
-    int d = MOTOR_MAX_DUTY / 5;
+    // 对话联动微动作幅度降到约 16%（原 20%）：弱电池下减小唤醒/切换瞬间的电机冲击电流
+    int d = MOTOR_MAX_DUTY / 6;
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
     switch (state) {
@@ -204,6 +205,15 @@ void MotorController::StateTask(void* arg) {
         DeviceState cur = Application::GetInstance().GetDeviceState();
         if (cur == last) continue;
         last = cur;
+
+        // 错峰：唤醒瞬间 WiFi 建链 + 喇叭提示音 + 屏幕重绘同时起峰，弱电池容易被瞬时电流拉塌。
+        // 延后 ~500ms 再让轮子开始摆动，把这部分电流峰值错到主峰之后；期间状态若又变了以最新为准。
+        if (cur == kDeviceStateConnecting || cur == kDeviceStateListening ||
+            cur == kDeviceStateSpeaking) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            cur = Application::GetInstance().GetDeviceState();
+            last = cur;
+        }
 
         // 仍在外部动作抑制期内则跳过（有符号差值处理 tick 回绕）
         if ((int32_t)(xTaskGetTickCount() - self.external_action_until_) < 0) {
