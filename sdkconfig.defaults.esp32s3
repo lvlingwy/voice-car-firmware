@@ -39,3 +39,5 @@ CONFIG_LV_USE_SNAPSHOT=y
 CONFIG_LV_USE_BUILTIN_MALLOC=y
 # CONFIG_LV_USE_CLIB_MALLOC is not set
 CONFIG_LV_MEM_SIZE_KILOBYTES=1024
+# 大脸层右上角电量数字用小号字体（face_display.cc 用 lv_font_montserrat_10，仅 ASCII 数字，省 Flash）
+CONFIG_LV_FONT_MONTSERRAT_10=y

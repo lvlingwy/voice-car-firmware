@@ -165,6 +165,14 @@ void MotorController::SuppressStateReaction(uint32_t ms) {
 
 // 对话状态 -> 微动作（幅度约 20% 占空比，桌面宠物只在原地小幅晃动，不会满地跑）
 void MotorController::OnStateChanged(DeviceState state) {
+#if !STATE_WHEEL_REACTIONS
+    // 降载档：状态切换不驱动轮子（仅保留显式动作/情绪/转向）
+    (void)state;
+    if (state_animation_callback_ != nullptr) {
+        state_animation_callback_(state);
+    }
+    return;
+#else
     // 对话联动微动作幅度降到约 16%（原 20%）：弱电池下减小唤醒/切换瞬间的电机冲击电流
     int d = MOTOR_MAX_DUTY / 6;
     MotionScript s; s.count = 0;
@@ -192,6 +200,7 @@ void MotorController::OnStateChanged(DeviceState state) {
     if (state_animation_callback_ != nullptr) {
         state_animation_callback_(state);
     }
+#endif
 }
 
 // 轮询状态机：仅在状态变化边沿触发，且避开外部动作抑制期

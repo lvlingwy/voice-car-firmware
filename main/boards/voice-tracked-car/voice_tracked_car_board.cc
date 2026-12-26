@@ -28,6 +28,11 @@
 // 用文件级指针指向板卡单例的 CameraActions；DECLARE_BOARD 保证板卡为单例。
 static CameraActions* g_state_anim_actions = nullptr;
 static void OnStateAnimation(DeviceState state) {
+#if !STATE_ARM_ANIMATIONS
+    // 降载档：状态切换不驱动双臂舵机（避免 SG90 频繁摆动发热 + 电流尖峰 + 主控频繁发 HTTP）
+    (void)state;
+    return;
+#else
     if (g_state_anim_actions == nullptr) return;
     switch (state) {
         case kDeviceStateListening:   g_state_anim_actions->PlayAnimation("listen");  break;
@@ -36,6 +41,7 @@ static void OnStateAnimation(DeviceState state) {
         case kDeviceStateIdle:        g_state_anim_actions->PlayAnimation("center");  break;
         default: break;  // 配网/升级/激活等不联动
     }
+#endif
 }
 
 class VoiceTrackedCarBoard : public WifiBoard {

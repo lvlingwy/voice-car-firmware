@@ -80,15 +80,18 @@ void FaceDisplay::SetupUI() {
     lv_obj_clear_flag(face_layer_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(face_layer_);   // 保证在最前，盖住 idle_info_ 与底层文字
 
-    // 大脸层右上角电量百分比（唤醒/对话时也能随时看到剩余电量；充电时显示"充XX%"）
+    // 大脸层右上角电量数字（仅数字，不带 %，10px 小字，避免在脸上显得突兀；充电状态见待机层）
     // 注意：screen 的主题文字色是黑色（配浅底），大脸层底色是纯黑，必须显式设白字，
     // 否则黑字黑底完全看不见（此前“唤醒不显示电量”的根因）。
     face_batt_label_ = lv_label_create(face_layer_);
-    lv_obj_set_pos(face_batt_label_, 84, 0);
-    lv_obj_set_width(face_batt_label_, 44);
+    lv_obj_set_pos(face_batt_label_, 101, 0);
+    lv_obj_set_width(face_batt_label_, 26);
     lv_label_set_long_mode(face_batt_label_, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(face_batt_label_, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_color(face_batt_label_, Ink(), 0);
+#if LV_FONT_MONTSERRAT_10
+    lv_obj_set_style_text_font(face_batt_label_, &lv_font_montserrat_10, 0);
+#endif
     lv_label_set_text(face_batt_label_, "");
 
     // 两只眼睛（白色圆角矩形，radius 大 => 胶囊/圆）
@@ -220,8 +223,8 @@ void FaceDisplay::UpdateFaceBattery() {
     last_face_battery_pct_ = pct;
     last_face_charging_ = charging;
     char buf[16];
-    if (charging) snprintf(buf, sizeof(buf), "充%d%%", pct);
-    else snprintf(buf, sizeof(buf), "%d%%", pct);
+    // 只显示纯数字（不带 %、不显示"充"），充电状态仍在待机层显示"充XX%"
+    snprintf(buf, sizeof(buf), "%d", pct);
     lv_label_set_text(face_batt_label_, buf);
 }
 
