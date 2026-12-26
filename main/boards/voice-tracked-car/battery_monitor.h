@@ -34,6 +34,8 @@ private:
     float prev_sample_v_ = 0.0f;
     int rise_streak_ = 0;
     int fall_streak_ = 0;
+    int level_streak_ = 0;        // 百分比同向变化确认计数（滞回防抖）
+    int level_dir_ = 0;           // 上次百分比变化方向：-1 降 / +1 升
     volatile int64_t last_update_us_ = 0;
     volatile int64_t last_rise_us_ = 0;
     bool logged_low_ = false;

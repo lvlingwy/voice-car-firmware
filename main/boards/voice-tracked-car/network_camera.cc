@@ -1,5 +1,6 @@
 #include "network_camera.h"
 #include "board.h"
+#include "camera_actions.h"   // CameraBusLock：与 /action 串行访问 ESP32-CAM 从机
 #include "system_info.h"
 #include "jpeg_to_image.h"
 #include "image_to_jpeg.h"
@@ -8,6 +9,7 @@
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -45,35 +47,44 @@ bool NetworkCamera::Capture() {
     }
 
     int64_t start = esp_timer_get_time();
-    auto http = network->CreateHttp(3);
-    if (!auth_header_.empty()) {
-        http->SetHeader("Authorization", auth_header_);
-    }
-    auto opened = http->Open("GET", capture_url_);
-    if (!opened) {
-        ESP_LOGE(TAG, "GET capture failed: %s", opened.error().ToString().c_str());
-        http->Close();
-        return false;
-    }
-    auto status = http->GetStatusCode();
-    if (!status || *status != 200) {
-        ESP_LOGE(TAG, "Capture HTTP status error: %d", status ? *status : -1);
-        http->Close();
-        return false;
-    }
+    {
+        // 从机 WebServer 单线程，取图时不能有 /action 并发，否则相互阻塞或错包
+        CameraBusLock bus_lock(6000);
+        if (!bus_lock.Acquired()) {
+            ESP_LOGE(TAG, "Camera bus busy, skip capture");
+            return false;
+        }
+        auto http = network->CreateHttp(5);
+        if (!auth_header_.empty()) {
+            http->SetHeader("Authorization", auth_header_);
+        }
+        auto opened = http->Open("GET", capture_url_);
+        if (!opened) {
+            ESP_LOGE(TAG, "GET capture failed: %s", opened.error().ToString().c_str());
+            http->Close();
+            return false;
+        }
+        auto status = http->GetStatusCode();
+        if (!status || *status != 200) {
+            ESP_LOGE(TAG, "Capture HTTP status error: %d", status ? *status : -1);
+            http->Close();
+            return false;
+        }
 
-    std::string body = http->ReadAll();
-    http->Close();
-    if (body.empty()) {
-        ESP_LOGE(TAG, "Capture returned empty body");
-        return false;
+        std::string body = http->ReadAll();
+        http->Close();
+        if (body.empty()) {
+            ESP_LOGE(TAG, "Capture returned empty body");
+            return false;
+        }
+        jpeg_.assign(body.begin(), body.end());
     }
-    jpeg_.assign(body.begin(), body.end());
     ESP_LOGI(TAG, "Captured %u bytes in %ld ms from %s",
              (unsigned)jpeg_.size(), (long)((esp_timer_get_time() - start) / 1000),
              capture_url_.c_str());
 
     // 摄像头板横装时画面会倾斜，按配置顺时针旋转后再上传（rotation=0 时零开销跳过）。
+    // 旋转放在锁外：它是主控本地 CPU 运算，不占用从机 HTTP 通道。
     if (!RotateFrameIfNeeded()) {
         ESP_LOGW(TAG, "Rotation failed; uploading original frame");
     }
@@ -116,18 +127,29 @@ bool NetworkCamera::RotateFrameIfNeeded() {
     }
     uint16_t* dst = reinterpret_cast<uint16_t*>(rotated);
 
-    // 逐像素映射到目标坐标（顺时针旋转）。
-    for (size_t y = 0; y < height; ++y) {
-        for (size_t x = 0; x < width; ++x) {
-            size_t dx, dy;
-            switch (rotation_) {
-                case 90:  dx = height - 1 - y; dy = x;              break;
-                case 180: dx = width  - 1 - x; dy = height - 1 - y; break;
-                case 270: dx = y;              dy = width  - 1 - x; break;
-                default:  dx = x;              dy = y;              break;
+    // 逐像素映射到目标坐标（顺时针旋转）。switch 移出内层循环，按角度走连续指针步进。
+    const uint16_t* row = src;
+    if (rotation_ == 90) {
+        for (size_t y = 0; y < height; ++y, row += width) {
+            for (size_t x = 0; x < width; ++x) {
+                dst[x * new_w + (height - 1 - y)] = row[x];
             }
-            dst[dy * new_w + dx] = src[y * width + x];
         }
+    } else if (rotation_ == 270) {
+        for (size_t y = 0; y < height; ++y, row += width) {
+            for (size_t x = 0; x < width; ++x) {
+                dst[(width - 1 - x) * new_w + y] = row[x];
+            }
+        }
+    } else if (rotation_ == 180) {
+        uint16_t* drow = dst + (height - 1) * new_w + (width - 1);
+        for (size_t y = 0; y < height; ++y, row += width, drow -= new_w) {
+            for (size_t x = 0; x < width; ++x) {
+                drow[-static_cast<ptrdiff_t>(x)] = row[x];
+            }
+        }
+    } else {
+        memcpy(dst, src, rotated_bytes);
     }
     heap_caps_free(rgb);
 

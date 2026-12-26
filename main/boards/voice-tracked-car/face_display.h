@@ -19,7 +19,8 @@
 //    label 继承 screen 主题字体以使用运行时加载的 common 汉字字库，不显式绑定
 //    basic 字库；时间取自 time()（联网后 OTA 同步），电量取自 BatteryMonitor。
 //  - 唤醒/连接/聆听/说话：显示占满屏的大脸（两只眼睛+一张嘴），
-//    盖住底层文字；按状态 + 情绪 + 随机眨眼 + 说话嘴动驱动。
+//    右上角叠加电量百分比（充电时显示"充XX%"），盖住底层文字；
+//    按状态 + 情绪 + 随机眨眼 + 说话嘴动驱动。
 //  - 超时回到待机或语音命令待机：重新切回待机信息层。
 //
 // face/text 两种偏好（MCP self.car.face_mode() 或触摸键长按切换，掉电保存）：
@@ -47,6 +48,7 @@ private:
     lv_obj_t* pupil_l_ = nullptr;
     lv_obj_t* pupil_r_ = nullptr;
     lv_obj_t* mouth_ = nullptr;
+    lv_obj_t* face_batt_label_ = nullptr;   // 大脸层右上角电量百分比
 
     // 待机信息层：左列日期/星期，右列时间/电量百分比
     lv_obj_t* idle_info_ = nullptr;
@@ -66,6 +68,9 @@ private:
     int last_date_day_ = -1;     // 上次刷新日期的"一年中的第几天"，跨天更新
     int last_clock_min_ = -2;    // 上次刷新时间的"一天中的第几分钟"，跨分钟更新
     int last_battery_pct_ = -1;  // 上次绘制的电量百分比，变化才重绘
+    bool last_battery_charging_ = false;
+    int last_face_battery_pct_ = -1;  // 大脸层右上角电量
+    bool last_face_charging_ = false;
     DeviceState last_state_ = kDeviceStateUnknown;
     bool boot_ready_shown_ = false;  // 本次开机是否已提示过"已就绪"
 
@@ -73,6 +78,7 @@ private:
     static bool IsFaceState(DeviceState state);
     void ApplyState(DeviceState state);
     void UpdateIdleInfo();
+    void UpdateFaceBattery();
     void DrawFace(int eye_h, int pupil_dx, int pupil_dy, int mouth_w, int mouth_h,
                   bool show_pupil);
     void ShowFaceLayer(bool show);

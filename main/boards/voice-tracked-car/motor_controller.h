@@ -74,6 +74,9 @@ public:
     // 状态描述（供 self.car.status 工具返回）
     const char* Status() const;
 
+    // 电机或主动动作抑制期是否仍在进行（电量采样据此避开动态压降）
+    bool IsActive() const;
+
 private:
     MotorController();
     ~MotorController();

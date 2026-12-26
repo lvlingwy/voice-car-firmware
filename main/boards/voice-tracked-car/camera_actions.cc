@@ -2,6 +2,7 @@
 #include "board.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <algorithm>
 #include <cstring>
 
@@ -11,6 +12,28 @@ static const size_t kAnimQueueLen = 8;
 static const size_t kAnimNameSize = 32;
 static const uint32_t kAnimTaskStack = 8192;   // HTTP 客户端需 >4KB，给足 8KB
 static const UBaseType_t kAnimTaskPriority = 3; // 低优先级，不抢音频线程
+static const uint32_t kHttpTimeoutMs = 5000;   // 从机 JPEG 抓帧+发送需要时间，3s 易误超时
+
+SemaphoreHandle_t CameraBusMutex() {
+    static SemaphoreHandle_t mutex = nullptr;
+    if (mutex == nullptr) {
+        mutex = xSemaphoreCreateMutex();
+    }
+    return mutex;
+}
+
+CameraBusLock::CameraBusLock(uint32_t timeout_ms) {
+    auto m = CameraBusMutex();
+    if (m != nullptr) {
+        acquired_ = (xSemaphoreTake(m, pdMS_TO_TICKS(timeout_ms)) == pdTRUE);
+    }
+}
+
+CameraBusLock::~CameraBusLock() {
+    if (acquired_) {
+        xSemaphoreGive(CameraBusMutex());
+    }
+}
 
 CameraActions::CameraActions(const std::string& capture_url)
     : action_url_(DeriveActionUrl(capture_url)) {
@@ -71,7 +94,12 @@ bool CameraActions::GetWithParams(const std::string& query) {
     }
 
     std::string url = action_url_ + "?" + query;
-    auto http = network->CreateHttp(3);
+    CameraBusLock lock(kHttpTimeoutMs);
+    if (!lock.Acquired()) {
+        ESP_LOGW(TAG, "Camera bus busy, skip action: %s", query.c_str());
+        return false;
+    }
+    auto http = network->CreateHttp(kHttpTimeoutMs);
     auto opened = http->Open("GET", url);
     if (!opened) {
         ESP_LOGW(TAG, "GET action failed: %s", opened.error().ToString().c_str());
@@ -128,11 +156,18 @@ bool CameraActions::PlayAnimation(const char* name) {
     if (anim_queue_ == nullptr) return false;
     char item[kAnimNameSize] = {0};
     strncpy(item, name, kAnimNameSize - 1);
-    // 非阻塞入队：队列满时丢弃本次短动画，绝不阻塞调用方（尤其是 motor_state 任务）
+    // 非阻塞入队；队列满时丢弃最旧的一条，保证最新动画不被旧队列拖住
     BaseType_t queued = xQueueSend(anim_queue_, item, 0);
     if (queued != pdTRUE) {
-        ESP_LOGW(TAG, "动画队列已满，丢弃: %s", name);
-        return false;
+        char dropped[kAnimNameSize];
+        if (xQueueReceive(anim_queue_, dropped, 0) == pdTRUE) {
+            queued = xQueueSend(anim_queue_, item, 0);
+        }
+        if (queued != pdTRUE) {
+            ESP_LOGW(TAG, "动画入队失败，丢弃: %s", name);
+            return false;
+        }
+        ESP_LOGW(TAG, "动画队列已满，丢弃最旧条目以播放: %s", name);
     }
     return true;
 }
@@ -140,9 +175,21 @@ bool CameraActions::PlayAnimation(const char* name) {
 void CameraActions::AnimTask(void* arg) {
     auto* self = static_cast<CameraActions*>(arg);
     char name[kAnimNameSize];
+    char last_name[kAnimNameSize] = {0};
+    int64_t last_done_us = 0;
     while (true) {
         if (xQueueReceive(self->anim_queue_, name, portMAX_DELAY) == pdTRUE) {
+            // 连续状态切换（listen/think/speak/center）会在 1~2 秒内重复投递同一动画，
+            // 跳过短时间重复请求，避免从机 HTTP 被无意义的动画占满。
+            int64_t now = esp_timer_get_time();
+            if (last_name[0] != '\0' && strcmp(name, last_name) == 0 &&
+                (now - last_done_us) < 1500000LL) {
+                continue;
+            }
+            strncpy(last_name, name, sizeof(last_name) - 1);
+            last_name[sizeof(last_name) - 1] = '\0';
             self->PlayAnimationSync(name);
+            last_done_us = esp_timer_get_time();
         }
     }
 }

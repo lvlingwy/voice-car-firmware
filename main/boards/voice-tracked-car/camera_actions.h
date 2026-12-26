@@ -4,7 +4,21 @@
 #include <string>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
+
+// ESP32-CAM 从机的 WebServer 是单线程串行处理：/capture（取图，较慢）与 /action（动作/动画）
+// 若同时发起，会互相阻塞、超时并导致后续请求错乱。用一把全局互斥锁把两类请求串行化。
+SemaphoreHandle_t CameraBusMutex();
+
+class CameraBusLock {
+public:
+    explicit CameraBusLock(uint32_t timeout_ms = 5000);
+    ~CameraBusLock();
+    bool Acquired() const { return acquired_; }
+private:
+    bool acquired_ = false;
+};
 
 // 摄像头从机动作客户端：把双臂舵机、补光灯的指令通过局域网 HTTP 发给 ESP32-CAM 从机。
 // 头部舵机已取消，转头/朝向统一由底盘差速转向完成（self.car.head_turn）。

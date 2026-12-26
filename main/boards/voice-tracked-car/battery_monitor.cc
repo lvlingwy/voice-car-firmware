@@ -1,8 +1,11 @@
 #include "battery_monitor.h"
+#include "motor_controller.h"
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
+#include <algorithm>
+#include <cstdlib>
 
 #define TAG "BatteryMonitor"
 
@@ -82,26 +85,59 @@ void BatteryMonitor::Refresh() {
     last_update_us_ = now;
 
     const int kSamples = 16;
-    int raw = 0;
+    int samples[kSamples];
     int valid = 0;
     for (int i = 0; i < kSamples; ++i) {
         int v = 0;
         if (adc_oneshot_read(adc_handle_, BATTERY_ADC_CHANNEL, &v) != ESP_OK) continue;
-        if (i >= 2) { raw += v; valid++; }   // 丢弃前 2 次，避开采样电容切换瞬态
+        if (i >= 2) samples[valid++] = v;   // 丢弃前 2 次，避开采样电容切换瞬态
     }
-    if (valid == 0) return;
+    if (valid < 5) return;
+    std::sort(samples, samples + valid);
+    // 中值截尾均值：剔除电机/舵机带来的尖峰毛刺
+    int lo = valid / 5, hi = valid - lo;
+    int raw = 0;
+    for (int i = lo; i < hi; ++i) raw += samples[i];
+    int count = hi - lo;
 
     // 12bit 满量程 4095 对应 3.3V；乘回分压比得到电池端电压
-    float adc_v = (raw / (float)valid) * (3.3f / 4095.0f) * BATTERY_ADC_CAL_FACTOR;
+    float adc_v = (raw / (float)count) * (3.3f / 4095.0f) * BATTERY_ADC_CAL_FACTOR;
     float bat_v = adc_v * (BATTERY_DIVIDER_UP + BATTERY_DIVIDER_DOWN) / BATTERY_DIVIDER_DOWN;
     if (bat_v < 4.0f || bat_v > 10.0f) return;  // 明显异常值丢弃
 
-    float smoothed = (voltage_ < 5.0f) ? bat_v : (voltage_ * 0.65f + bat_v * 0.35f);
+    // 强平滑：2 秒采样、0.88/0.12 指数滤波（时间常数约 16 秒），电网波动不再直接反映到百分比
+    float smoothed = (voltage_ < 5.0f) ? bat_v : (voltage_ * 0.88f + bat_v * 0.12f);
     voltage_ = smoothed;
-    level_ = VoltageToLevel(smoothed);
+
+    bool pin_charging = (gpio_get_level(BATTERY_CHARGING_GPIO) == 1);
+    // 电机/舵机动作期间母线会有动态压降：冻结百分比与低电量判定，只用硬件脚判断充电
+    if (MotorController::GetInstance().IsActive()) {
+        prev_sample_v_ = 0.0f;
+        rise_streak_ = 0;
+        fall_streak_ = 0;
+        charging_ = pin_charging;
+        if (charging_) { low_ = false; logged_low_ = false; }
+        return;
+    }
+
+    // 百分比慢跟随 + 滞回：目标差 ≥3% 且连续 2 次同向才调整，每次最多 2%，避免 1% 来回跳
+    uint8_t target = VoltageToLevel(smoothed);
+    int diff = (int)target - (int)level_;
+    if (diff >= 3 || diff <= -3) {
+        int dir = (diff > 0) ? 1 : -1;
+        if (dir == level_dir_) level_streak_++;
+        else { level_dir_ = dir; level_streak_ = 1; }
+        if (level_streak_ >= 2) {
+            int step = std::min(std::abs(diff), 2);
+            level_ = (uint8_t)std::clamp((int)level_ + dir * step, 0, 100);
+            level_streak_ = 0;
+        }
+    } else {
+        level_dir_ = 0;
+        level_streak_ = 0;
+    }
 
     // 充电判定：充电检测脚优先；未焊该线时按电池电压连续上升趋势兜底
-    bool pin_charging = (gpio_get_level(BATTERY_CHARGING_GPIO) == 1);
     if (prev_sample_v_ > 5.0f) {
         float delta = bat_v - prev_sample_v_;
         if (delta > 0.025f) {

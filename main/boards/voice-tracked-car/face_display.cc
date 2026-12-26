@@ -80,6 +80,14 @@ void FaceDisplay::SetupUI() {
     lv_obj_clear_flag(face_layer_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(face_layer_);   // 保证在最前，盖住 idle_info_ 与底层文字
 
+    // 大脸层右上角电量百分比（唤醒/对话时也能随时看到剩余电量；充电时显示"充XX%"）
+    face_batt_label_ = lv_label_create(face_layer_);
+    lv_obj_set_pos(face_batt_label_, 82, 1);
+    lv_obj_set_width(face_batt_label_, 44);
+    lv_label_set_long_mode(face_batt_label_, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(face_batt_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_text(face_batt_label_, "");
+
     // 两只眼睛（白色圆角矩形，radius 大 => 胶囊/圆）
     auto make_eye = [&](lv_obj_t*& eye, lv_obj_t*& pupil) {
         eye = lv_obj_create(face_layer_);
@@ -102,8 +110,8 @@ void FaceDisplay::SetupUI() {
     };
     make_eye(eye_l_, pupil_l_);
     make_eye(eye_r_, pupil_r_);
-    lv_obj_set_pos(eye_l_, 16, 8);
-    lv_obj_set_pos(eye_r_, 72, 8);
+    lv_obj_set_pos(eye_l_, 16, 14);
+    lv_obj_set_pos(eye_r_, 72, 14);
 
     // 嘴（白色圆角矩形）
     mouth_ = lv_obj_create(face_layer_);
@@ -114,7 +122,7 @@ void FaceDisplay::SetupUI() {
     lv_obj_set_style_pad_all(mouth_, 0, 0);
     lv_obj_set_style_radius(mouth_, 4, 0);
     lv_obj_clear_flag(mouth_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(mouth_, 47, 46);
+    lv_obj_set_pos(mouth_, 47, 52);
 
     // 80ms 定时器：轮询状态 + 眨眼 + 嘴动
     anim_timer_ = lv_timer_create(AnimTick, 80, this);
@@ -123,7 +131,7 @@ void FaceDisplay::SetupUI() {
     ShowFaceLayer(false);
     lv_obj_add_flag(idle_info_, LV_OBJ_FLAG_HIDDEN);
 
-    ESP_LOGI(TAG, "分层显示就绪：启动=原生启动界面 / 待机=左日期星期+右时间电量+顶栏电池图标 / 唤醒对话=大脸；默认模式=%s",
+    ESP_LOGI(TAG, "分层显示就绪：启动=原生启动界面 / 待机=左日期星期+右时间电量+顶栏电池图标 / 唤醒对话=大脸+右上角电量；默认模式=%s",
              face_mode_ ? "表情" : "文字");
 }
 
@@ -196,14 +204,32 @@ void FaceDisplay::AnimTick(lv_timer_t* timer) {
     self->ApplyState(Application::GetInstance().GetDeviceState());
 }
 
+void FaceDisplay::UpdateFaceBattery() {
+    if (face_batt_label_ == nullptr) return;
+    auto& bat = BatteryMonitor::GetInstance();
+    int pct = bat.GetLevel();
+    bool charging = bat.IsCharging();
+    if (pct == last_face_battery_pct_ && charging == last_face_charging_) return;
+    last_face_battery_pct_ = pct;
+    last_face_charging_ = charging;
+    char buf[16];
+    if (charging) snprintf(buf, sizeof(buf), "充%d%%", pct);
+    else snprintf(buf, sizeof(buf), "%d%%", pct);
+    lv_label_set_text(face_batt_label_, buf);
+}
+
 void FaceDisplay::UpdateIdleInfo() {
-    // 电量百分比：BatteryMonitor 内部 2 秒节流采样，仅百分比变化时重绘
-    int pct = BatteryMonitor::GetInstance().GetLevel();
-    if (pct != last_battery_pct_) {
+    // 电量百分比：BatteryMonitor 内部 2 秒节流采样 + 中值/指数滤波，仅变化时重绘
+    auto& bat = BatteryMonitor::GetInstance();
+    int pct = bat.GetLevel();
+    bool charging = bat.IsCharging();
+    if (pct != last_battery_pct_ || charging != last_battery_charging_) {
         last_battery_pct_ = pct;
+        last_battery_charging_ = charging;
         if (batt_label_ != nullptr) {
-            char buf[12];
-            snprintf(buf, sizeof(buf), "%d%%", pct);
+            char buf[16];
+            if (charging) snprintf(buf, sizeof(buf), "充%d%%", pct);
+            else snprintf(buf, sizeof(buf), "%d%%", pct);
             lv_label_set_text(batt_label_, buf);
         }
     }
@@ -315,7 +341,8 @@ void FaceDisplay::ApplyState(DeviceState state) {
         return;
     }
 
-    // 唤醒/连接/聆听/说话：全屏大脸
+    // 唤醒/连接/聆听/说话：全屏大脸 + 右上角电量百分比
+    UpdateFaceBattery();
 
     // 眨眼调度：随机 3.6~6.4 秒一次，持续 2 tick（160ms）
     if (--blink_countdown_ <= 0) {
@@ -402,5 +429,5 @@ void FaceDisplay::DrawFace(int eye_h, int pupil_dx, int pupil_dy, int mouth_w, i
     // 嘴：宽高可变（说话开合），保持水平居中
     lv_obj_set_size(mouth_, mouth_w, mouth_h);
     lv_obj_set_style_radius(mouth_, mouth_h / 2, 0);
-    lv_obj_set_pos(mouth_, (width_ - mouth_w) / 2, 48 - mouth_h / 2);
+    lv_obj_set_pos(mouth_, (width_ - mouth_w) / 2, 52 - mouth_h / 2);
 }

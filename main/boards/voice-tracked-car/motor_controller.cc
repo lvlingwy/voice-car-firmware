@@ -127,6 +127,10 @@ void MotorController::Move(int left_duty, int right_duty, uint32_t duration_ms) 
     // 外部主动动作：屏蔽拟人联动一段时间，防止状态边沿来抢动作
     SuppressStateReaction(duration_ms + 1500);
     cancel_current_ = false;
+    // 新动作优先：清空尚未播放的旧脚本，避免连续转向指令在队列里排队造成"转两下不动"
+    if (script_queue_ != nullptr) {
+        xQueueReset(script_queue_);
+    }
     MotionScript script;
     script.count = 2;
     script.steps[0] = {left_duty, right_duty, duration_ms};
@@ -306,4 +310,8 @@ void MotorController::Emotion(const char* name) {
 
 const char* MotorController::Status() const {
     return moving_ ? "moving" : "stopped";
+}
+
+bool MotorController::IsActive() const {
+    return moving_ || (int32_t)(xTaskGetTickCount() - external_action_until_) < 0;
 }
