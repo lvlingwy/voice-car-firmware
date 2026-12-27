@@ -4,6 +4,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #define TAG "CameraActions"
@@ -137,6 +138,13 @@ bool CameraActions::Send(int left, int right, int led) {
     if (query.empty()) {
         return true;  // 没有任何参数，视为空操作成功
     }
+    // 显式角度命令优先：清空待播动画队列里残留的 center/listen 等请求，
+    // 否则先入队的 idle center 可能在举手命令之后才执行，把手动姿态立刻覆盖掉。
+    if (left >= 0 || right >= 0) {
+        if (anim_queue_ != nullptr) {
+            xQueueReset(anim_queue_);
+        }
+    }
     ESP_LOGI(TAG, "Send action: %s", query.c_str());
     return GetWithParams(query);
 }
@@ -153,6 +161,25 @@ bool CameraActions::Greet() {
 bool CameraActions::Celebrate() {
     // 双臂高举
     return Send(160, 160, -1);
+}
+
+bool CameraActions::QueueArmPose(int left, int right) {
+    if (anim_queue_ == nullptr) return false;
+    char item[kAnimNameSize] = {0};
+    snprintf(item, sizeof(item), "@%d,%d", left, right);
+    // 与动画一样：队列满时丢弃最旧条目，保证最新姿态立即生效
+    BaseType_t queued = xQueueSend(anim_queue_, item, 0);
+    if (queued != pdTRUE) {
+        char dropped[kAnimNameSize];
+        if (xQueueReceive(anim_queue_, dropped, 0) == pdTRUE) {
+            queued = xQueueSend(anim_queue_, item, 0);
+        }
+    }
+    if (queued != pdTRUE) {
+        ESP_LOGW(TAG, "姿态队列入队失败: %s", item);
+        return false;
+    }
+    return true;
 }
 
 bool CameraActions::PlayAnimation(const char* name) {
@@ -183,10 +210,19 @@ void CameraActions::AnimTask(void* arg) {
     int64_t last_done_us = 0;
     while (true) {
         if (xQueueReceive(self->anim_queue_, name, portMAX_DELAY) == pdTRUE) {
-            // 连续状态切换（listen/think/speak/center）会在 1~2 秒内重复投递同一动画，
-            // 跳过短时间重复请求，避免从机 HTTP 被无意义的动画占满。
+            // '@L,R' 为异步姿态命令，直接执行并清掉后续排队动画
+            if (name[0] == '@') {
+                int l = -1, r = -1;
+                if (sscanf(name + 1, "%d,%d", &l, &r) == 2) {
+                    self->Send(l, r, -1);
+                }
+                continue;
+            }
+            // 连续状态切换（listen/think）会在 1~2 秒内重复投递同一动画，跳过短时间重复请求；
+            // 但 center 永不去重，确保 idle 一定可靠停掉循环动画。
             int64_t now = esp_timer_get_time();
-            if (last_name[0] != '\0' && strcmp(name, last_name) == 0 &&
+            bool is_center = (strcmp(name, "center") == 0);
+            if (!is_center && last_name[0] != '\0' && strcmp(name, last_name) == 0 &&
                 (now - last_done_us) < 1500000LL) {
                 continue;
             }

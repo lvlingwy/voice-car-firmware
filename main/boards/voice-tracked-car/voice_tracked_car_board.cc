@@ -8,6 +8,7 @@
 #include "mcp_server.h"
 #include "led/single_led.h"
 #include "assets/lang_config.h"
+#include "audio/codecs/no_audio_codec.h"
 #include "motor_controller.h"
 #include "network_camera.h"
 #include "camera_actions.h"
@@ -16,6 +17,8 @@
 #include "settings.h"
 
 #include <cstdlib>
+#include <atomic>
+#include <cmath>
 #include <esp_log.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_ops.h>
@@ -24,27 +27,86 @@
 
 #define TAG "VoiceTrackedCar"
 
-// 对话状态 -> 摄像头从机双臂短动画（静态回调，供 MotorController 状态任务调用）
-// 2026-12-27 最终方案：手臂按 90° 中位水平安装，抬举角 20=下垂 / 90=平举 / 160=高举。
-// 开机、待机、静置时从机默认且持续保持双臂下垂（center=20）；唤醒/说话/思考时循环轻抬，
-// 回到 idle 再下发 center 恢复下垂；情绪/跳舞播完自动回下垂。
-// 用文件级指针指向板卡单例的 CameraActions；DECLARE_BOARD 保证板卡为单例。
+// ============ 双臂状态联动 + 音量包络驱动 ============
+// 角度语义：抬举角 20=下垂 / 90=平举 / 160=高举（从机内部自动镜像左臂舵机，
+//           主控绝不能再做 180-angle，否则左臂会被镜像两次）。
+// 1) 手动保持：收到 self.car.arm_action 后置 g_manual_arm_hold=true，
+//    此后 listen/speak/think/idle 状态联动全部不碰手臂，直到下一次 arm_action
+//    或情绪/跳舞动作（PlayEmotion 清除保持）。这样"举起左手"不会说完话就放下。
+// 2) 静置不晃：idle 用显式 Send(20,20)（会清空从机动画及主控待播队列），
+//    彻底停掉 listen/speak 循环动画，双臂稳稳垂下。
+// 3) 说话时：由 VoiceCarAudioCodec 采集播放 PCM 的 RMS 音量包络，
+//    SpeechArmTask 每 350ms 让双臂以平举 90 为中点对称上下起伏，语调高抬、低回落。
 static CameraActions* g_state_anim_actions = nullptr;
+static std::atomic<bool> g_manual_arm_hold{false};
+static std::atomic<int>  g_speech_level{0};   // 播放音量包络 0~1000
+
 static void OnStateAnimation(DeviceState state) {
 #if !STATE_ARM_ANIMATIONS
-    // 降载档：状态切换不驱动双臂舵机（避免 SG90 频繁摆动发热 + 电流尖峰 + 主控频繁发 HTTP）
     (void)state;
     return;
 #else
     if (g_state_anim_actions == nullptr) return;
+    if (g_manual_arm_hold.load()) return;    // 手动姿态期间，状态联动不覆盖
     switch (state) {
         case kDeviceStateListening:   g_state_anim_actions->PlayAnimation("listen");  break;
-        case kDeviceStateSpeaking:    g_state_anim_actions->PlayAnimation("speak");   break;
+        case kDeviceStateSpeaking:    break;  // 说话由 SpeechArmTask 按语调音量实时驱动
         case kDeviceStateConnecting:  g_state_anim_actions->PlayAnimation("think");   break;
-        case kDeviceStateIdle:        g_state_anim_actions->PlayAnimation("center");  break;
+        case kDeviceStateIdle:        g_state_anim_actions->QueueArmPose(20, 20);         break;
         default: break;  // 配网/升级/激活等不联动
     }
 #endif
+}
+
+// 轻量音量采集：只算 RMS，不阻塞/不改动 PCM，音频线程额外开销 <1%
+class VoiceCarAudioCodec : public NoAudioCodecSimplex {
+public:
+    using NoAudioCodecSimplex::NoAudioCodecSimplex;
+    void OutputData(std::vector<int16_t>& data) override {
+        int64_t sum = 0;
+        int n = 0;
+        for (size_t i = 0; i < data.size(); i += 4) {  // 每 4 个采样抽 1 个即可反映包络
+            int32_t v = data[i];
+            sum += (int64_t)v * v;
+            ++n;
+        }
+        int level = 0;
+        if (n > 0) {
+            double rms = std::sqrt((double)sum / n);
+            level = (int)(rms * 1000.0 / 6000.0);      // RMS 6000 -> 1000
+            if (level > 1000) level = 1000;
+        }
+        g_speech_level.store(level);
+        NoAudioCodecSimplex::OutputData(data);
+    }
+};
+
+// 说话态双臂驱动：以水平前平举 90 为中点，随语调音量上下对称摆动（62~122）
+static void SpeechArmTask(void* arg) {
+    (void)arg;
+    float ema = 0.0f;
+    int last_sent = -1;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(350));
+#if STATE_ARM_ANIMATIONS
+        bool speaking = (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking);
+        if (!speaking || g_manual_arm_hold.load() || g_state_anim_actions == nullptr) {
+            ema = 0.0f;
+            last_sent = -1;
+            continue;
+        }
+        int raw = g_speech_level.exchange(0);
+        ema = ema * 0.55f + (float)raw * 0.45f;
+        int angle = 90 + (int)((ema - 180.0f) * 32.0f / 700.0f);
+        if (angle < 62) angle = 62;
+        if (angle > 122) angle = 122;
+        if (ema < 60.0f) angle = 90;                    // 句间停顿回平举
+        if (last_sent < 0 || abs(angle - last_sent) >= 4) {
+            g_state_anim_actions->QueueArmPose(angle, angle);
+            last_sent = angle;
+        }
+#endif
+    }
 }
 
 class VoiceTrackedCarBoard : public WifiBoard {
@@ -176,6 +238,8 @@ private:
     // 底盘由电机控制器非阻塞脚本播放（含转向摆动）；双臂经一条 HTTP 交给 ESP32-CAM 从机按时轴播放。
     // 情绪名与从机动画名一一对应（dance/happy/love/curious/angry/shy/sad/wakeup）。
     void PlayEmotion(const std::string& emotion) {
+        // 情绪/跳舞为主动动作，解除手动姿态保持，由动画重新接管双臂
+        g_manual_arm_hold.store(false);
         MotorController::GetInstance().Emotion(emotion.c_str());
         if (camera_actions_ == nullptr) return;
         camera_actions_->PlayAnimation(emotion.c_str());
@@ -304,20 +368,27 @@ private:
 
         mcp.AddTool(
             "self.car.arm_action",
-            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为抬举角度，范围 20~160："
-            "20=自然下垂（开机/待机/静置默认，平时保持下垂）、90=水平前平举（舵机中位）、160=高举。"
-            "两个参数分别给左右臂角度；默认 20 下垂。"
-            "用户说'抬手/挥手/张开手臂/举手/摆手/抱一下'时调用；打招呼单臂平举可设 left=90,right=20；双臂高举设 left=160,right=160。",
+            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为「抬举角度」，范围 20~160："
+            "20=自然下垂（放下该手）、90=水平前平举、160=高举（举起该手）。"
+            "left 对应机器人的左手、right 对应机器人的右手（从机内部已做左右舵机镜像，直接填即可）。"
+            "只动一只手时只传对应参数，另一只传 -1 表示保持原姿态不变（不要把另一只设成 20）："
+            "用户说'举起左手'设 left=160,right=-1；'放下左手'设 left=20,right=-1；"
+            "'举起右手'设 right=160,left=-1；'放下右手'设 right=20,left=-1；"
+            "'举起两只手'设 left=160,right=160；'放下两只手'设 left=20,right=20。"
+            "执行后双臂会一直保持这个姿态不动，直到下一次手臂指令或情绪/跳舞动作，"
+            "期间说话/待机都不会把手臂放下来。",
             PropertyList({
-                Property("left", kPropertyTypeInteger, 20, 20, 160),
-                Property("right", kPropertyTypeInteger, 20, 20, 160),
+                Property("left", kPropertyTypeInteger, -1, -1, 160),
+                Property("right", kPropertyTypeInteger, -1, -1, 160),
             }),
             [this](const PropertyList& p) -> ReturnValue {
-                // 抬举角语义：20=下垂、90=平举、160=高举；左臂舵机镜像、右臂同向
-                int left = 180 - p["left"].value<int>();
+                // 重要：从机 handleAction 内部已做 ARM_TO_SERVO_LEFT(a)=180-a 的镜像，
+                // 主控这里必须直接传「抬举角」，绝不可再取 180-angle（会造成左臂二次镜像、方向全反）。
+                int left = p["left"].value<int>();
                 int right = p["right"].value<int>();
+                g_manual_arm_hold.store(true);   // 保持姿态，直到下一次 arm_action 或情绪/跳舞
                 bool ok = camera_actions_->Send(left, right, -1);
-                return ok ? std::string("arms moved") : std::string("arm action failed (check camera IP/power)");
+                return ok ? std::string("arms moved and held") : std::string("arm action failed (check camera IP/power)");
             });
 
         mcp.AddTool(
@@ -420,8 +491,13 @@ public:
             network_camera_ = new NetworkCamera(url);
             network_camera_->SetRotation(rotation);
             camera_actions_ = new CameraActions(url);  // 双臂/补光灯经从机 HTTP 执行
-            g_state_anim_actions = camera_actions_;    // 供对话状态联动回调使用
+            g_state_anim_actions = camera_actions_;    // 供对话状态联动与语调驱动使用
             MotorController::GetInstance().SetStateAnimationCallback(OnStateAnimation);
+            static bool speech_arm_started = false;
+            if (!speech_arm_started) {
+                speech_arm_started = true;
+                xTaskCreate(SpeechArmTask, "speech_arm", 4096, nullptr, 2, nullptr);
+            }
             ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 动作=%s",
                      url.c_str(), rotation, camera_actions_->ActionUrl().c_str());
         }
@@ -435,7 +511,7 @@ public:
 
     virtual AudioCodec* GetAudioCodec() override {
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
-        static NoAudioCodecSimplex audio_codec(
+        static VoiceCarAudioCodec audio_codec(
             AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
             AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);

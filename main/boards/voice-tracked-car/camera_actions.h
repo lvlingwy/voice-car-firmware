@@ -56,6 +56,11 @@ public:
     bool Greet();       // 打招呼：单臂平举
     bool Celebrate();   // 开心：双臂高举
 
+    // 异步设置双臂姿态：只入队、立即返回，由高栈 cam_anim 任务执行 HTTP。
+    // 可在 motor_state / speech_arm 等低栈任务里安全调用；left/right 为抬举角，传 -1 表示不变。
+    // 该命令会清空待播动画队列，并在从机侧取消正在播放的循环动画，保证姿态稳定保持。
+    bool QueueArmPose(int left, int right);
+
     // 异步播放从机内置的具名动作序列：只入队、立即返回，不执行 HTTP。
     // name 可选: dance/happy/love/curious/angry/shy/sad/wakeup/listen/speak/think/center
     // 从机本地按时轴逐帧播放，与底盘脚本时长对齐，实现轮子+双臂联动。
