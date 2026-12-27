@@ -33,8 +33,9 @@
 // 1) 手动保持：收到 self.car.arm_action 后置 g_manual_arm_hold=true，
 //    此后 listen/speak/think/idle 状态联动全部不碰手臂，直到下一次 arm_action
 //    或情绪/跳舞动作（PlayEmotion 清除保持）。这样"举起左手"不会说完话就放下。
-// 2) 静置不晃：idle 用显式 Send(20,20)（会清空从机动画及主控待播队列），
-//    彻底停掉 listen/speak 循环动画，双臂稳稳垂下。
+// 2) 静置/沉默不晃：idle 用显式 Send(20,20) 下垂；listening/connecting 用显式
+//    QueueArmPose(90,90) 抬到平举后保持不动（绝不播放循环动画）；
+//    这样唤醒后沉默时双臂静止，直到说话才由 SpeechArmTask 驱动起伏。
 // 3) 说话时：由 VoiceCarAudioCodec 采集播放 PCM 的 RMS 音量包络，
 //    SpeechArmTask 每 350ms 让双臂以平举 90 为中点对称上下起伏，语调高抬、低回落。
 static CameraActions* g_state_anim_actions = nullptr;
@@ -49,10 +50,10 @@ static void OnStateAnimation(DeviceState state) {
     if (g_state_anim_actions == nullptr) return;
     if (g_manual_arm_hold.load()) return;    // 手动姿态期间，状态联动不覆盖
     switch (state) {
-        case kDeviceStateListening:   g_state_anim_actions->PlayAnimation("listen");  break;
+        case kDeviceStateListening:   g_state_anim_actions->QueueArmPose(90, 90);   break;  // 抬到平举后静止，沉默不乱动
         case kDeviceStateSpeaking:    break;  // 说话由 SpeechArmTask 按语调音量实时驱动
-        case kDeviceStateConnecting:  g_state_anim_actions->PlayAnimation("think");   break;
-        case kDeviceStateIdle:        g_state_anim_actions->QueueArmPose(20, 20);         break;
+        case kDeviceStateConnecting:  g_state_anim_actions->QueueArmPose(90, 90);   break;  // 连接中同样静态平举
+        case kDeviceStateIdle:        g_state_anim_actions->QueueArmPose(20, 20);   break;  // 静置下垂并保持
         default: break;  // 配网/升级/激活等不联动
     }
 #endif
