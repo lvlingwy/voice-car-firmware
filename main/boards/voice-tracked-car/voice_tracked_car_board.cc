@@ -25,8 +25,9 @@
 #define TAG "VoiceTrackedCar"
 
 // 对话状态 -> 摄像头从机双臂短动画（静态回调，供 MotorController 状态任务调用）
-// 2026-12-27：手臂默认向下安装后，90=自然下垂；listen/speak/think 在从机循环保持轻抬，
-// idle 时 center 让双臂自然垂放（零持续承重、省电）。
+// 2026-12-27 最终方案：手臂按 90° 中位水平安装，抬举角 20=下垂 / 90=平举 / 160=高举。
+// 开机、待机、静置时从机默认且持续保持双臂下垂（center=20）；唤醒/说话/思考时循环轻抬，
+// 回到 idle 再下发 center 恢复下垂；情绪/跳舞播完自动回下垂。
 // 用文件级指针指向板卡单例的 CameraActions；DECLARE_BOARD 保证板卡为单例。
 static CameraActions* g_state_anim_actions = nullptr;
 static void OnStateAnimation(DeviceState state) {
@@ -303,16 +304,16 @@ private:
 
         mcp.AddTool(
             "self.car.arm_action",
-            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为抬举角度，有效范围 90~170："
-            "90=自然下垂（平时/待机）、约150=前平举（活动/打招呼）、170=最高（平举略向上，需要高举时用）。"
-            "低于 90 会自动钳到 90，不会让手臂向后伸。两个参数分别给左右臂角度；默认 90 下垂。"
-            "用户说'抬手/挥手/张开手臂/举手/摆手/抱一下'时调用；打招呼单臂平举可设 left=150,right=90；双臂高举设 left=170,right=170。",
+            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为抬举角度，范围 20~160："
+            "20=自然下垂（开机/待机/静置默认，平时保持下垂）、90=水平前平举（舵机中位）、160=高举。"
+            "两个参数分别给左右臂角度；默认 20 下垂。"
+            "用户说'抬手/挥手/张开手臂/举手/摆手/抱一下'时调用；打招呼单臂平举可设 left=90,right=20；双臂高举设 left=160,right=160。",
             PropertyList({
-                Property("left", kPropertyTypeInteger, 90, 90, 170),
-                Property("right", kPropertyTypeInteger, 90, 90, 170),
+                Property("left", kPropertyTypeInteger, 20, 20, 160),
+                Property("right", kPropertyTypeInteger, 20, 20, 160),
             }),
             [this](const PropertyList& p) -> ReturnValue {
-                // 抬举角度语义：90=下垂、150=平举、170=最高；左臂舵机与抬举角镜像，右臂同向
+                // 抬举角语义：20=下垂、90=平举、160=高举；左臂舵机镜像、右臂同向
                 int left = 180 - p["left"].value<int>();
                 int right = p["right"].value<int>();
                 bool ok = camera_actions_->Send(left, right, -1);
