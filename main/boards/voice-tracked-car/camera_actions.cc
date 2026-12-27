@@ -80,7 +80,8 @@ std::string CameraActions::DeriveActionUrl(const std::string& capture_url) {
 }
 
 int CameraActions::ClampAngle(int a) {
-    if (a < 10) return 10;
+    // 抬举角度：90=下垂、150=前平举、170=最高（略向上）；低于 90 即向后伸，禁止
+    if (a < 90) return 90;
     if (a > 170) return 170;
     return a;
 }
@@ -141,17 +142,17 @@ bool CameraActions::Send(int left, int right, int led) {
 }
 
 bool CameraActions::Center() {
-    return Send(90, 90, -1);
+    return Send(90, 90, -1);  // 双臂自然下垂
 }
 
 bool CameraActions::Greet() {
-    // 双臂张开（举到两侧）
-    return Send(160, 20, -1);
+    // 单臂平举打招呼
+    return Send(150, 90, -1);
 }
 
 bool CameraActions::Celebrate() {
-    // 开心：双臂上举
-    return Send(160, 160, -1);
+    // 双臂高举（最高）
+    return Send(170, 170, -1);
 }
 
 bool CameraActions::PlayAnimation(const char* name) {

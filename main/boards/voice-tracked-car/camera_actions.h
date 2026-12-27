@@ -29,7 +29,8 @@ private:
 //   GET /action?left=&right=&led=
 //   GET /action?anim=<name>
 // 本类负责从 NETWORK_CAMERA_URL（形如 http://192.168.10.110/capture）派生出主机地址，
-// 再拼接 /action 路径。舵机角度语义：0~180，90 为中位（具体机械装配由用户定义）。
+// 再拼接 /action 路径。舵机角度语义（抬举角）：90=自然下垂、150=前平举、170=最高（略向上）；
+// 低于 90 会自动钳到 90，不会使手臂向后伸。从机内部自动镜像左臂舵机。
 //
 // 【重要】HTTP 客户端 esp_http_client 很吃栈（实测需 >4KB），绝不能在 2KB 的
 // motor_state 任务里同步调用，否则进入 Idle 触发动画时会栈溢出 panic 重启。
@@ -46,14 +47,14 @@ public:
     void SetCaptureUrl(const std::string& capture_url);
 
     // 同步发送动作（仅在栈充足的调用上下文使用，如 MCP 回调）。
-    //   left/right: 0~180 的角度；传 -1 表示该通道不变（不写入 URL）
+    //   left/right: 抬举角 90~170（90 下垂 / 150 平举 / 170 最高）；传 -1 表示该通道不变
     //   led: 0 关 / 1 开；传 -1 表示不变
     bool Send(int left = -1, int right = -1, int led = -1);
 
     // 预设姿态（拟人联动用）
-    bool Center();      // 双臂回中位
-    bool Greet();       // 打招呼：双臂张开
-    bool Celebrate();   // 开心：双臂上举
+    bool Center();      // 双臂自然下垂
+    bool Greet();       // 打招呼：单臂平举
+    bool Celebrate();   // 开心：双臂高举
 
     // 异步播放从机内置的具名动作序列：只入队、立即返回，不执行 HTTP。
     // name 可选: dance/happy/love/curious/angry/shy/sad/wakeup/listen/speak/think/center

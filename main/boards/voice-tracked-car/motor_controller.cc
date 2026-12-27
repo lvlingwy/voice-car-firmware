@@ -234,87 +234,101 @@ void MotorController::StateTask(void* arg) {
 
 // ==================== 情绪/状态动画 ====================
 // 用脚本描述，交给播放任务非阻塞执行。d=MOTOR_MAX_DUTY
+// 2026-12-27：手臂改为默认下垂后，整套情绪/跳舞同步改成「温柔慢节奏」——
+// 占空比降到 20%~38%，拉长每段时长，减少急停急转；dance 用低占空比差速缓慢转满一圈，
+// 与从机 10s 民族舞风格双臂动画对齐。
 
 void MotorController::WakeUp() {
-    int d = MOTOR_MAX_DUTY;
+    int e = MOTOR_MAX_DUTY / 4;   // 25% 温柔试探
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(d, d, 120); add(-d, -d, 120); add(d, d, 120); add(-d, -d, 120);  // 前后试探
-    add(-d, d, 500); add(d, -d, 500);                                    // 左右张望
+    add(e, e, 250); add(-e, -e, 250); add(e/2, e/2, 250); add(-e/2, -e/2, 250);  // 前后轻探
+    add(-e/2, e/2, 400); add(e/2, -e/2, 400);                                    // 缓慢左右张望
     add(0, 0, 0);
     PlayScript(s);
 }
 
 void MotorController::Happy() {
-    int d = MOTOR_MAX_DUTY;
+    int e = MOTOR_MAX_DUTY / 4;   // 25%
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(d, d, 150); add(-d, -d, 120); add(d/2, d, 150); add(d, d/2, 150);
-    add(-d, -d, 120); add(d, d, 150);
+    add(e/2, e/2, 400); add(-e/2, -e/2, 400);
+    add(e, e/2, 400); add(e/2, e, 400);
+    add(0, 0, 400);
     add(0, 0, 0);
     PlayScript(s);
 }
 
 void MotorController::Sad() {
-    int d = MOTOR_MAX_DUTY;
+    int e = MOTOR_MAX_DUTY / 3;   // 33% 缓慢后退
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(-d/2, -d/2, 400); add(0, 0, 200); add(-d/2, -d/2, 400);  // 缓慢后退
+    add(-e, -e, 400); add(0, 0, 200); add(-e, -e, 400);
     add(0, 0, 0);
     PlayScript(s);
 }
 
 void MotorController::Angry() {
-    int d = MOTOR_MAX_DUTY;
+    int e = MOTOR_MAX_DUTY / 3;   // 33%，收敛冲撞感
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(d, d, 250); add(-d, -d, 180); add(d, d, 250); add(-d, -d, 180); add(d, d, 250);
+    add(e, e, 350); add(-e/2, -e/2, 250); add(e, e, 350); add(-e/2, -e/2, 250);
+    add(e/2, e/2, 500);
     add(0, 0, 0);
     PlayScript(s);
 }
 
 void MotorController::Curious() {
-    int d = MOTOR_MAX_DUTY;
+    int e = MOTOR_MAX_DUTY / 4;   // 25%
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(-d/2, d/2, 350); add(0, 0, 200); add(d/2, -d/2, 350); add(0, 0, 200);
-    add(-d/2, d/2, 350);
+    add(-e, e, 500); add(0, 0, 300); add(e, -e, 500); add(0, 0, 300);
+    add(-e, e, 500); add(0, 0, 500);
     add(0, 0, 0);
     PlayScript(s);
 }
 
 void MotorController::Love() {
-    int d = MOTOR_MAX_DUTY;
+    int e = MOTOR_MAX_DUTY / 5;   // 20%
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(d/3, d/3, 900); add(-d/4, d/4, 350); add(d/4, -d/4, 350); add(-d/4, d/4, 350);
+    add(e, e, 1000); add(-e/2, e/2, 500); add(e/2, -e/2, 500);
+    add(0, 0, 1000);
     add(0, 0, 0);
     PlayScript(s);
 }
 
 void MotorController::Shy() {
-    int d = MOTOR_MAX_DUTY;
+    int e = MOTOR_MAX_DUTY / 3;   // 33%
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(-d/2, -d/2, 600); add(0, 0, 250); add(-d/3, -d/3, 450);
+    add(-e, -e, 600); add(0, 0, 250); add(-e/2, -e/2, 450);
     add(0, 0, 0);
     PlayScript(s);
 }
 
 void MotorController::Dance() {
-    int d = MOTOR_MAX_DUTY;
-    MotionScript s; s.count = 0;
-    auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    // 8 步舞蹈：前进→左转→右转→后退→前进→左转→右转→收尾（对齐 qebabe 思路）
-    add(d, d, 300);    add(-d, d, 350);  add(d, -d, 350);  add(-d, -d, 300);
-    add(d, d, 300);    add(-d, d, 350);  add(d, -d, 350);  add(d/2, d/2, 200);
+    int e = MOTOR_MAX_DUTY / 3;   // 33% 慢速差速旋转（约 6s 转满一圈，开环估算）
+    int s = MOTOR_MAX_DUTY / 5;   // 20% 轻缓点步
+    MotionScript s_step; s_step.count = 0;
+    auto add = [&](int L, int R, uint32_t ms){ if (s_step.count < 24) s_step.steps[s_step.count++] = {L, R, ms}; };
+    // 民族舞风格 10.1s：起势垂臂→轻点步→高举亮相→缓慢左转一整圈→双臂舒展→缓缓收势
+    // 与从机 F_DANCE[] 11 帧关键帧时长对齐（合计 10000ms）
+    add(0, 0, 800);              // ① 起势：静立，双臂从下垂缓缓抬起
+    add(s, s, 600);              // ② 轻缓进一步
+    add(-s, -s, 600);            // ③ 轻缓退一步
+    add(0, 0, 400);              // ④ 亮相停顿
+    add(-e, e, 3000);            // ⑤⑥ 缓慢左转约半圈：双臂交替高举
+    add(0, 0, 300);              // ⑦ 转身亮相
+    add(-e, e, 3000);            // ⑧⑨ 继续缓慢左转补足一整圈：双臂高举后缓落
+    add(0, 0, 400);              // ⑩⑪ 收势定格，双臂自然下垂
     add(0, 0, 0);
-    PlayScript(s);
+    PlayScript(s_step);
 }
 
 void MotorController::Emotion(const char* name) {
-    // 情绪/跳舞是主动动作，屏蔽状态联动约 4 秒，避免被打断
-    SuppressStateReaction(4000);
+    // 情绪/跳舞是主动动作，屏蔽状态联动（满 11.5s，覆盖 10s 舞蹈，避免说话态抢走双臂动画）
+    SuppressStateReaction(11500);
     cancel_current_ = false;
     if (strcmp(name, "happy") == 0)        Happy();
     else if (strcmp(name, "sad") == 0)     Sad();

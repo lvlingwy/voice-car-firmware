@@ -25,6 +25,8 @@
 #define TAG "VoiceTrackedCar"
 
 // 对话状态 -> 摄像头从机双臂短动画（静态回调，供 MotorController 状态任务调用）
+// 2026-12-27：手臂默认向下安装后，90=自然下垂；listen/speak/think 在从机循环保持轻抬，
+// idle 时 center 让双臂自然垂放（零持续承重、省电）。
 // 用文件级指针指向板卡单例的 CameraActions；DECLARE_BOARD 保证板卡为单例。
 static CameraActions* g_state_anim_actions = nullptr;
 static void OnStateAnimation(DeviceState state) {
@@ -239,13 +241,13 @@ private:
         // ---- 阶段二：情绪动作 ----
         mcp.AddTool(
             "self.car.emotion",
-            "让双轮机器人用动作表达情绪/跳舞/打招呼。emotion 可选: happy(开心蹦跳)/"
-            "sad(低落后退)/angry(生气冲撞)/curious(好奇张望)/love(亲昵靠近)/"
-            "shy(害羞退缩)/dance(跳舞)/wakeup(唤醒打招呼:前后试探+左右张望)。"
+            "让双轮机器人用温柔的动作表达情绪/跳舞/打招呼。emotion 可选: happy(开心轻抬臂)/"
+            "sad(低落后退)/angry(轻扬双臂)/curious(好奇张望)/love(亲昵靠近)/"
+            "shy(害羞退缩)/dance(民族舞风格慢舞，约10秒含缓慢转整圈)/wakeup(唤醒打招呼:前后轻探+左右张望)。"
             "当用户表达情绪(如'我好开心''我有点难过')、要求'跳舞/表演'，"
             "或被唤醒打招呼时，在合适语境主动调用此工具让机器人用动作回应。"
-            "本工具会让底盘移动与摄像头从机上的双臂挥摆同步表演一段完整动画"
-            "（跳舞时轮子前进/转弯，车身随转向摆动，双臂交替高举挥摆，手舞足蹈）。",
+            "本工具会让底盘与摄像头从机上的双臂温柔联动表演一段完整动画"
+            "（dance 约 10 秒民族舞风格：起势垂臂→平举→缓慢转满一圈→双臂高举→缓缓收势，动作轻柔不剧烈）。",
             PropertyList({
                 Property("emotion", kPropertyTypeString),
             }),
@@ -301,18 +303,18 @@ private:
 
         mcp.AddTool(
             "self.car.arm_action",
-            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为 0~180 的角度，90 为中位，"
-            "约 160 抬起、约 20 放下。两个参数分别给左右臂角度；默认 90 中位。"
-            "用户说'抬手/挥手/张开手臂/举手/摆手/抱一下'时调用；打招呼可设 left=160,right=20。",
+            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为抬举角度，有效范围 90~170："
+            "90=自然下垂（平时/待机）、约150=前平举（活动/打招呼）、170=最高（平举略向上，需要高举时用）。"
+            "低于 90 会自动钳到 90，不会让手臂向后伸。两个参数分别给左右臂角度；默认 90 下垂。"
+            "用户说'抬手/挥手/张开手臂/举手/摆手/抱一下'时调用；打招呼单臂平举可设 left=150,right=90；双臂高举设 left=170,right=170。",
             PropertyList({
-                Property("left", kPropertyTypeInteger, 90, 0, 180),
-                Property("right", kPropertyTypeInteger, 90, 0, 180),
+                Property("left", kPropertyTypeInteger, 90, 90, 170),
+                Property("right", kPropertyTypeInteger, 90, 90, 170),
             }),
             [this](const PropertyList& p) -> ReturnValue {
-                // 实机双臂舵机安装方向相反：工具描述仍保持约 160=抬起 / 20=放下，
-                // 发给从机前取 180-angle 校正（2026-12-24 实测）
+                // 抬举角度语义：90=下垂、150=平举、170=最高；左臂舵机与抬举角镜像，右臂同向
                 int left = 180 - p["left"].value<int>();
-                int right = 180 - p["right"].value<int>();
+                int right = p["right"].value<int>();
                 bool ok = camera_actions_->Send(left, right, -1);
                 return ok ? std::string("arms moved") : std::string("arm action failed (check camera IP/power)");
             });
