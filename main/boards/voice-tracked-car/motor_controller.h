@@ -51,6 +51,7 @@ public:
     void Move(int left_duty, int right_duty, uint32_t duration_ms);
 
     // ---- 情绪/状态动画（动作脚本，非阻塞播放）----
+    void WakeUpStep();  // 唤醒小步：前进一小步 → 停 → 退回原位（与双臂平举同步）
     void WakeUp();      // 唤醒：前后试探 + 原地转圈
     void Happy();       // 开心：轻快扭动
     void Sad();         // 悲伤：缓慢后退
@@ -63,7 +64,10 @@ public:
 
     // ---- 对话状态拟人联动 ----
     // 开启/关闭（默认开启）。关闭后仅保留 MCP 主动动作。
-    void SetStateReaction(bool enabled) { reaction_enabled_ = enabled; }
+    void SetStateReaction(bool enabled) {
+        reaction_enabled_ = enabled;
+        if (!enabled) last_state_ = kDeviceStateUnknown;  // 关闭时清边沿，避免重开误触发唤醒动作
+    }
     bool IsStateReactionEnabled() const { return reaction_enabled_; }
 
     // 状态边沿回调：由板卡层注入，把 listening/speaking/connecting/idle
@@ -96,6 +100,7 @@ private:
     volatile bool cancel_current_;        // Stop() 时中止当前脚本剩余步骤
     volatile bool reaction_enabled_;      // 拟人联动总开关
     StateAnimationCallback state_animation_callback_ = nullptr;  // 状态->头臂动画回调
+    DeviceState   last_state_ = kDeviceStateUnknown; // 上次联动状态，用于识别 idle→唤醒边沿
     TickType_t    external_action_until_; // 外部动作抑制截止 tick
 };
 

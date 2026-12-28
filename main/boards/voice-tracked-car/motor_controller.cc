@@ -163,38 +163,46 @@ void MotorController::SuppressStateReaction(uint32_t ms) {
     external_action_until_ = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
 }
 
-// 对话状态 -> 微动作（幅度约 20% 占空比，桌面宠物只在原地小幅晃动，不会满地跑）
+// 对话状态 -> 底盘动作：唤醒瞬间走「前进一小步→退回」，其余状态保持轻微联动
 void MotorController::OnStateChanged(DeviceState state) {
+    // idle → connecting/listening 判定为一次唤醒（connecting 仅约 100ms，StateTask 可能已延后到 listening）
+    bool wakeup_edge = (last_state_ == kDeviceStateIdle) &&
+                       (state == kDeviceStateConnecting || state == kDeviceStateListening);
+    last_state_ = state;
 #if !STATE_WHEEL_REACTIONS
     // 降载档：状态切换不驱动轮子（仅保留显式动作/情绪/转向）
-    (void)state;
+    (void)wakeup_edge;
     if (state_animation_callback_ != nullptr) {
         state_animation_callback_(state);
     }
     return;
 #else
-    // 对话联动微动作幅度约 25%：比 16% 更有存在感，但仍远低于情绪主动作
-    int d = MOTOR_MAX_DUTY / 4;
-    MotionScript s; s.count = 0;
-    auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    switch (state) {
-        case kDeviceStateListening:   // 聆听：温柔左右摆（尾巴/身体晃动感）
-            add(-d, d, 220); add(d, -d, 220); add(0, 0, 0);
-            break;
-        case kDeviceStateSpeaking:    // 说话：前倾一下再回正
-            add(d, d, 160); add(-d/2, -d/2, 140); add(0, 0, 0);
-            break;
-        case kDeviceStateConnecting:  // 思考/连接：轻微左右晃
-            add(-d/2, d/2, 180); add(d/2, -d/2, 180); add(0, 0, 0);
-            break;
-        case kDeviceStateIdle:        // 空闲回正：轻稳停下
-            add(0, 0, 0);
-            break;
-        default:                      // 配网/升级/激活等状态不联动
-            return;
+    if (wakeup_edge) {
+        WakeUpStep();
+    } else {
+        // 对话联动微动作幅度约 25%：比 16% 更有存在感，但仍远低于情绪主动作
+        int d = MOTOR_MAX_DUTY / 4;
+        MotionScript s; s.count = 0;
+        auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
+        switch (state) {
+            case kDeviceStateListening:   // 聆听：温柔左右摆（尾巴/身体晃动感）
+                add(-d, d, 220); add(d, -d, 220); add(0, 0, 0);
+                break;
+            case kDeviceStateSpeaking:    // 说话：前倾一下再回正
+                add(d, d, 160); add(-d/2, -d/2, 140); add(0, 0, 0);
+                break;
+            case kDeviceStateConnecting:  // 思考/连接：轻微左右晃
+                add(-d/2, d/2, 180); add(d/2, -d/2, 180); add(0, 0, 0);
+                break;
+            case kDeviceStateIdle:        // 空闲回正：轻稳停下
+                add(0, 0, 0);
+                break;
+            default:                      // 配网/升级/激活等状态不联动
+                return;
+        }
+        cancel_current_ = false;
+        PlayScript(s);
     }
-    cancel_current_ = false;
-    PlayScript(s);
 
     // 同步驱动摄像头从机的头/臂动画（回调由板卡层注入）
     if (state_animation_callback_ != nullptr) {
@@ -234,8 +242,21 @@ void MotorController::StateTask(void* arg) {
 
 // ==================== 情绪/状态动画 ====================
 // 用脚本描述，交给播放任务非阻塞执行。d=MOTOR_MAX_DUTY
-// 2026-12-27 调整：温柔 ≠ 没劲。时长与慢节奏保留，占空比从 20~33% 提到 40~60%，
-// dance 用 50% 差速旋转 7.2s 转满 360°（按实测 33%/6s≈200° 标定），与从机 10.3s 双臂动画对齐。
+// 2026-12-28：按用户实测定标（50% 占空比 7.2s≈360° → 约 50°/s），
+// dance 旋转提到 80% 占空比 ≈ 80°/s，实现 360°/4.5s、90°/1.125s；
+// 11 段底盘脚本与从机 F_DANCE[] 11 帧严格对齐（合计 16100ms）。
+
+void MotorController::WakeUpStep() {
+    int w = MOTOR_MAX_DUTY * 55 / 100;  // 55% 前进一小步，再原路退回
+    MotionScript s; s.count = 0;
+    auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
+    add(w, w, 300);      // 往前一小步（与双臂平举同步）
+    add(0, 0, 120);      // 稍停
+    add(-w, -w, 300);    // 退回原位
+    add(0, 0, 0);
+    cancel_current_ = false;
+    PlayScript(s);
+}
 
 void MotorController::WakeUp() {
     int e = MOTOR_MAX_DUTY * 50 / 100;  // 50% 温柔试探
@@ -307,27 +328,29 @@ void MotorController::Shy() {
 }
 
 void MotorController::Dance() {
-    int e = MOTOR_MAX_DUTY * 50 / 100;  // 50% 差速旋转：实测 33%/6s≈200°，按此标定 50%/7.2s≈360°
-    int s = MOTOR_MAX_DUTY * 35 / 100;  // 35% 轻缓点步
+    int e = MOTOR_MAX_DUTY * 80 / 100;  // 80% 差速 ≈ 80°/s：90°/1.125s、360°/4.5s
+    int w = MOTOR_MAX_DUTY * 55 / 100;  // 55% 前进一步 / 后退一步
     MotionScript s_step; s_step.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s_step.count < 24) s_step.steps[s_step.count++] = {L, R, ms}; };
-    // 民族舞风格 10.3s：起势垂臂→轻点步→高举亮相→缓慢左转一整圈→双臂舒展→缓缓收势
-    // 与从机 F_DANCE[] 11 帧关键帧时长严格对齐（合计 10300ms）
-    add(0, 0, 800);              // ① 起势：静立，双臂从下垂缓缓抬起
-    add(s, s, 600);              // ② 轻缓进一步
-    add(-s, -s, 600);            // ③ 轻缓退一步
-    add(0, 0, 400);              // ④ 亮相停顿
-    add(-e, e, 3600);            // ⑤⑥ 缓慢左转约半圈：双臂交替高举
-    add(0, 0, 300);              // ⑦ 转身亮相
-    add(-e, e, 3600);            // ⑧⑨ 继续缓慢左转补足一整圈：双臂高举后缓落
-    add(0, 0, 400);              // ⑩⑪ 收势定格，双臂自然下垂
-    add(0, 0, 0);
+    // 用户定制 11 段（合计 16100ms），与从机 F_DANCE[] 11 帧逐帧对齐
+    add(-e,  e, 1125);  // ① 左臂高举、右臂平举，向左转 90°
+    add( e, -e, 1125);  // ② 双臂放下，向右转 90° 回位
+    add( e, -e, 1125);  // ③ 右臂高举、左臂平举，向右转 90°
+    add(-e,  e, 1125);  // ④ 向左转 90° 归位
+    add(-e,  e, 4500);  // ⑤ 平举双臂，向左转 360°
+    add( e, -e, 4500);  // ⑥ 高举双臂，向右转 360°
+    add( 0,  0,  400);  // ⑦ 放下双臂
+    add( w,  w,  600);  // ⑧ 往前走一步
+    add( 0,  0,  500);  // ⑨ 平举双手
+    add( 0,  0,  500);  // ⑩ 放下双手
+    add(-w, -w,  600);  // ⑪ 往后退一步，结束
+    add( 0,  0,    0);
     PlayScript(s_step);
 }
 
 void MotorController::Emotion(const char* name) {
-    // 情绪/跳舞是主动动作，屏蔽状态联动（满 12.5s，覆盖 10.3s 舞蹈，避免说话态抢走双臂动画）
-    SuppressStateReaction(12500);
+    // 情绪/跳舞是主动动作，屏蔽状态联动（满 17s，覆盖 16.1s 舞蹈，避免说话态抢走双臂动画）
+    SuppressStateReaction(17000);
     cancel_current_ = false;
     if (strcmp(name, "happy") == 0)        Happy();
     else if (strcmp(name, "sad") == 0)     Sad();

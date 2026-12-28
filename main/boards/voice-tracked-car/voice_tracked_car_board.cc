@@ -27,20 +27,25 @@
 
 #define TAG "VoiceTrackedCar"
 
-// ============ 双臂状态联动 + 音量包络驱动 ============
+// ============ 双臂状态联动 + 语调交叉摆臂 + 安静缓降 ============
 // 角度语义：抬举角 20=下垂 / 90=平举 / 160=高举（从机内部自动镜像左臂舵机，
 //           主控绝不能再做 180-angle，否则左臂会被镜像两次）。
-// 1) 手动保持：收到 self.car.arm_action 后置 g_manual_arm_hold=true，
-//    此后 listen/speak/think/idle 状态联动全部不碰手臂，直到下一次 arm_action
-//    或情绪/跳舞动作（PlayEmotion 清除保持）。这样"举起左手"不会说完话就放下。
-// 2) 静置/沉默不晃：idle 用显式 Send(20,20) 下垂；listening/connecting 用显式
-//    QueueArmPose(90,90) 抬到平举后保持不动（绝不播放循环动画）；
-//    这样唤醒后沉默时双臂静止，直到说话才由 SpeechArmTask 驱动起伏。
-// 3) 说话时：由 VoiceCarAudioCodec 采集播放 PCM 的 RMS 音量包络，
-//    SpeechArmTask 每 350ms 让双臂以平举 90 为中点对称上下起伏，语调高抬、低回落。
+// 编排（2026-12-28）：
+//   待机 idle        -> 20,20 自然下垂
+//   唤醒 idle→conn/listen -> 底盘前进一小步+退回，双臂平举 90,90；安静后缓慢放下
+//   安静 listening   -> 麦克风/喇叭都安静超过 1.5s，按 6 档缓降到 20；有人说话即抬回平举
+//   聆听→说话 speaking -> 先双臂高举 155,155 亮相约 0.8s
+//   说话 speaking    -> 以平举 90 为中心、左右反相交叉摆动（非平行摆），幅度随音量/语调包络，
+//                       每 600ms 交换上下手，形成声文并茂的交替手势
+//   手动 arm_action  -> g_manual_arm_hold 保持姿态，状态联动不覆盖，直到下一次指令或情绪动作
 static CameraActions* g_state_anim_actions = nullptr;
-static std::atomic<bool> g_manual_arm_hold{false};
-static std::atomic<int>  g_speech_level{0};   // 播放音量包络 0~1000
+static std::atomic<bool>      g_manual_arm_hold{false};
+static std::atomic<int>       g_speech_level{0};        // 播放音量包络 0~1000
+static std::atomic<int>       g_mic_level{0};           // 麦克风输入音量包络 0~1000
+static std::atomic<TickType_t> g_arm_intro_until{0};    // 唤醒/高举亮相保护期，SpeechArmTask 不覆盖
+static std::atomic<TickType_t> g_quiet_since{0};        // 最近一次检测到人声的时间
+static std::atomic<int>       g_quiet_down_step{0};     // 安静缓降档位 0..6
+static DeviceState            g_last_arm_state = kDeviceStateUnknown;
 
 static void OnStateAnimation(DeviceState state) {
 #if !STATE_ARM_ANIMATIONS
@@ -48,12 +53,32 @@ static void OnStateAnimation(DeviceState state) {
     return;
 #else
     if (g_state_anim_actions == nullptr) return;
-    if (g_manual_arm_hold.load()) return;    // 手动姿态期间，状态联动不覆盖
+    if (g_manual_arm_hold.load()) { g_last_arm_state = state; return; }
+    bool from_idle = (g_last_arm_state == kDeviceStateIdle);
+    g_last_arm_state = state;
+    TickType_t now = xTaskGetTickCount();
     switch (state) {
-        case kDeviceStateListening:   g_state_anim_actions->QueueArmPose(90, 90);   break;  // 抬到平举后静止，沉默不乱动
-        case kDeviceStateSpeaking:    break;  // 说话由 SpeechArmTask 按语调音量实时驱动
-        case kDeviceStateConnecting:  g_state_anim_actions->QueueArmPose(90, 90);   break;  // 连接中同样静态平举
-        case kDeviceStateIdle:        g_state_anim_actions->QueueArmPose(20, 20);   break;  // 静置下垂并保持
+        case kDeviceStateConnecting:
+        case kDeviceStateListening:
+            if (from_idle) {
+                // 唤醒瞬间：底盘走 WakeUpStep()（前一小步再退回），双臂平举
+                g_state_anim_actions->QueueArmPose(90, 90);
+                g_arm_intro_until.store(now + pdMS_TO_TICKS(1400));
+                g_quiet_since.store(now);
+                g_quiet_down_step.store(0);
+            }
+            break;
+        case kDeviceStateSpeaking:
+            // 聆听到说话：双臂高举亮相，之后由 SpeechArmTask 接手交叉摆臂
+            g_state_anim_actions->QueueArmPose(155, 155);
+            g_arm_intro_until.store(now + pdMS_TO_TICKS(800));
+            g_quiet_down_step.store(0);
+            break;
+        case kDeviceStateIdle:
+            g_state_anim_actions->QueueArmPose(20, 20);
+            g_arm_intro_until.store(0);
+            g_quiet_down_step.store(0);
+            break;
         default: break;  // 配网/升级/激活等不联动
     }
 #endif
@@ -64,6 +89,16 @@ class VoiceCarAudioCodec : public NoAudioCodecSimplex {
 public:
     using NoAudioCodecSimplex::NoAudioCodecSimplex;
     void OutputData(std::vector<int16_t>& data) override {
+        g_speech_level.store(CalcRms(data));
+        NoAudioCodecSimplex::OutputData(data);
+    }
+    bool InputData(std::vector<int16_t>& data) override {
+        bool ok = NoAudioCodecSimplex::InputData(data);
+        if (ok) g_mic_level.store(CalcRms(data));
+        return ok;
+    }
+private:
+    static int CalcRms(const std::vector<int16_t>& data) {
         int64_t sum = 0;
         int n = 0;
         for (size_t i = 0; i < data.size(); i += 4) {  // 每 4 个采样抽 1 个即可反映包络
@@ -77,34 +112,71 @@ public:
             level = (int)(rms * 1000.0 / 6000.0);      // RMS 6000 -> 1000
             if (level > 1000) level = 1000;
         }
-        g_speech_level.store(level);
-        NoAudioCodecSimplex::OutputData(data);
+        return level;
     }
 };
 
-// 说话态双臂驱动：以水平前平举 90 为中点，随语调音量上下对称摆动（62~122）
+// 说话交叉摆臂 + 安静缓降：300ms 一拍，所有 HTTP 都走专用低栈任务，不占音频线程
 static void SpeechArmTask(void* arg) {
     (void)arg;
     float ema = 0.0f;
-    int last_sent = -1;
+    int last_left = -1, last_right = -1;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(350));
+        vTaskDelay(pdMS_TO_TICKS(300));
 #if STATE_ARM_ANIMATIONS
-        bool speaking = (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking);
-        if (!speaking || g_manual_arm_hold.load() || g_state_anim_actions == nullptr) {
+        if (g_manual_arm_hold.load() || g_state_anim_actions == nullptr ||
+            MotorController::GetInstance().IsActive()) {   // 情绪/跳舞期间不抢从机动画
             ema = 0.0f;
-            last_sent = -1;
+            last_left = last_right = -1;
             continue;
         }
-        int raw = g_speech_level.exchange(0);
-        ema = ema * 0.55f + (float)raw * 0.45f;
-        int angle = 90 + (int)((ema - 180.0f) * 32.0f / 700.0f);
-        if (angle < 62) angle = 62;
-        if (angle > 122) angle = 122;
-        if (ema < 60.0f) angle = 90;                    // 句间停顿回平举
-        if (last_sent < 0 || abs(angle - last_sent) >= 4) {
-            g_state_anim_actions->QueueArmPose(angle, angle);
-            last_sent = angle;
+        DeviceState st = Application::GetInstance().GetDeviceState();
+        TickType_t now = xTaskGetTickCount();
+
+        if (st == kDeviceStateSpeaking) {
+            if (now < g_arm_intro_until.load()) {   // 高举亮相期不覆盖
+                last_left = last_right = -1;
+                continue;
+            }
+            int raw = g_speech_level.exchange(0);
+            ema = ema * 0.45f + (float)raw * 0.55f;
+            // 以平举 90 为中心、左右反相：一上一下交叉摆动，幅度随语调/音量变化
+            int delta = (int)((ema - 120.0f) * 45.0f / 700.0f);
+            if (delta < 8)  delta = 8;    // 轻声也保留可见交叉
+            if (delta > 42) delta = 42;   // 最大 48~132°，克制不夸张
+            bool flip = ((now / pdMS_TO_TICKS(600)) & 1) != 0;
+            int left  = flip ? (90 - delta) : (90 + delta);
+            int right = flip ? (90 + delta) : (90 - delta);
+            if (abs(left - last_left) >= 4 || abs(right - last_right) >= 4) {
+                g_state_anim_actions->QueueArmPose(left, right);
+                last_left = left;
+                last_right = right;
+            }
+        } else if (st == kDeviceStateListening) {
+            // 有人说话（麦克风声或残留喇叭声）→ 抬回平举回应并重置安静计时
+            int mic = g_mic_level.exchange(0);
+            int spk = g_speech_level.exchange(0);
+            if (mic > 900 || spk > 900) {
+                g_quiet_since.store(now);
+                g_quiet_down_step.store(0);
+                if (last_left != 90 || last_right != 90) {
+                    g_state_anim_actions->QueueArmPose(90, 90);
+                    last_left = last_right = 90;
+                }
+            } else if (now >= g_arm_intro_until.load() &&
+                       (now - g_quiet_since.load()) > pdMS_TO_TICKS(1500) &&
+                       g_quiet_down_step.load() < 6) {
+                // 安静超过 1.5s：分 6 档缓慢放下（每 300ms 一档，约 1.8s 到位）
+                static const int kDown[] = {78, 66, 54, 42, 30, 20};
+                int a = kDown[g_quiet_down_step.fetch_add(1)];
+                g_state_anim_actions->QueueArmPose(a, a);
+                last_left = last_right = a;
+            }
+            ema = 0.0f;
+        } else {
+            ema = 0.0f;
+            last_left = last_right = -1;
+            g_quiet_down_step.store(0);
         }
 #endif
     }
