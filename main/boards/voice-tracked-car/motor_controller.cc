@@ -165,9 +165,12 @@ void MotorController::SuppressStateReaction(uint32_t ms) {
 
 // 对话状态 -> 底盘动作：唤醒瞬间走「前进一小步→退回」，其余状态保持轻微联动
 void MotorController::OnStateChanged(DeviceState state) {
-    // idle → connecting/listening 判定为一次唤醒（connecting 仅约 100ms，StateTask 可能已延后到 listening）
+    // idle → connecting/listening/speaking 判定为一次唤醒：
+    // connecting 仅约 100ms，StateTask 延后 500ms 后才回调，可能已跨到 listening 甚至 speaking，
+    // 三者都算唤醒边沿，避免"唤醒没往前走"。
     bool wakeup_edge = (last_state_ == kDeviceStateIdle) &&
-                       (state == kDeviceStateConnecting || state == kDeviceStateListening);
+                       (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                        state == kDeviceStateSpeaking);
     last_state_ = state;
 #if !STATE_WHEEL_REACTIONS
     // 降载档：状态切换不驱动轮子（仅保留显式动作/情绪/转向）
@@ -247,13 +250,19 @@ void MotorController::StateTask(void* arg) {
 // 11 段底盘脚本与从机 F_DANCE[] 11 帧严格对齐（合计 16100ms）。
 
 void MotorController::WakeUpStep() {
-    int w = MOTOR_MAX_DUTY * 55 / 100;  // 55% 前进一小步，再原路退回
+    // 2026-12-28：原 55%/300ms 起步太轻，肉眼几乎看不出前进；提到 75%/650ms
+    // （约 7~8cm 一步，与双臂平举同步），停 150ms 后原路退回，温柔但明显可见。
+    int w = MOTOR_MAX_DUTY * 75 / 100;
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
-    add(w, w, 300);      // 往前一小步（与双臂平举同步）
-    add(0, 0, 120);      // 稍停
-    add(-w, -w, 300);    // 退回原位
+    add(w, w, 650);      // 往前一小步（与双臂平举同步）
+    add(0, 0, 150);      // 稍停
+    add(-w, -w, 650);    // 退回原位
     add(0, 0, 0);
+    // 清掉状态切换前残留的微动作脚本，保证唤醒小步第一时间起跑
+    if (script_queue_ != nullptr) {
+        xQueueReset(script_queue_);
+    }
     cancel_current_ = false;
     PlayScript(s);
 }
