@@ -589,8 +589,8 @@ public:
                 speech_arm_started = true;
                 xTaskCreate(SpeechArmTask, "speech_arm", 4096, nullptr, 2, nullptr);
             }
-            ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 动作=%s",
-                     url.c_str(), rotation, camera_actions_->ActionUrl().c_str());
+            ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 从机=%s（双臂本地驱动）",
+                     url.c_str(), rotation, camera_actions_->HostUrl().c_str());
         }
         InitializeTools();
 

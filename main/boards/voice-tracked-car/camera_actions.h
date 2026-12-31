@@ -1,7 +1,10 @@
 #ifndef CAMERA_ACTIONS_H
 #define CAMERA_ACTIONS_H
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <string>
 
 // 串行化主控侧访问 ESP32-CAM 从机的短 HTTP 请求（/capture、/led、/report）。
