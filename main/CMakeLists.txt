@@ -1237,6 +1237,7 @@ idf_component_register(SRCS ${SOURCES}
                         esp_driver_tsens
                         esp_app_format
                         app_update
+                        esp_http_server
                         http_parser
                         spi_flash
                         mbedtls

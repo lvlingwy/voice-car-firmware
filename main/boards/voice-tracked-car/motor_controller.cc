@@ -18,7 +18,7 @@ MotorController& MotorController::GetInstance() {
 MotorController::MotorController()
     : script_queue_(nullptr), player_task_(nullptr), state_task_(nullptr),
       moving_(false), cancel_current_(false), reaction_enabled_(true),
-      external_action_until_(0) {
+      external_action_until_(0), manual_drive_until_(0) {
 }
 
 MotorController::~MotorController() {}
@@ -138,6 +138,23 @@ void MotorController::Move(int left_duty, int right_duty, uint32_t duration_ms) 
     PlayScript(script);
 }
 
+// 手机摇杆连续差速：清掉旧脚本，屏蔽状态联动 700ms，直接写 PWM。
+// 与 Stop() 不同，不置 cancel_current_=true，避免后续情绪/舞蹈脚本被误中止。
+void MotorController::Drive(int left_duty, int right_duty) {
+    if (script_queue_ != nullptr) {
+        xQueueReset(script_queue_);
+    }
+    manual_drive_until_ = xTaskGetTickCount() + pdMS_TO_TICKS(700);
+    SuppressStateReaction(700);
+    SetWheels(left_duty, right_duty);
+}
+
+void MotorController::DriveStop() {
+    manual_drive_until_ = 0;
+    StopHardware();
+    SuppressStateReaction(0);    // 立即恢复对话状态联动
+}
+
 void MotorController::PlayTask(void* arg) {
     // 静态任务函数：必须通过单例拿回实例再访问成员（与 StateTask 同款写法）
     auto& self = GetInstance();
@@ -146,13 +163,16 @@ void MotorController::PlayTask(void* arg) {
         if (xQueueReceive(self.script_queue_, &script, portMAX_DELAY) == pdTRUE) {
             for (int i = 0; i < script.count; ++i) {
                 if (self.cancel_current_) break;   // 被 Stop() 中止
+                if ((int32_t)(xTaskGetTickCount() - self.manual_drive_until_) < 0) break; // 手机摇杆接管
                 const auto& step = script.steps[i];
                 self.SetWheels(step.left, step.right);
                 if (step.duration_ms > 0) {
                     vTaskDelay(pdMS_TO_TICKS(step.duration_ms));
                 }
             }
-            if (!self.cancel_current_) {
+            // 手机接管时不调 StopHardware()，否则会清掉摇杆刚写入的 PWM
+            if (!self.cancel_current_ &&
+                (int32_t)(xTaskGetTickCount() - self.manual_drive_until_) >= 0) {
                 self.StopHardware();   // 脚本自然播完，只停车、不清队列
             }
         }

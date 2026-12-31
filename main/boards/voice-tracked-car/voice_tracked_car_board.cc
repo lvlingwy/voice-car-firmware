@@ -14,8 +14,10 @@
 #include "camera_actions.h"
 #include "face_display.h"
 #include "battery_monitor.h"
+#include "phone_remote.h"
 #include "settings.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <atomic>
 #include <cmath>
@@ -167,6 +169,62 @@ static void SpeechArmTask(void* arg) {
         }
 #endif
     }
+}
+
+// ============ 手机遥控桥接（复用现有电机/从机接口，不动小智核心代码） ============
+static void RemoteDrive(int left, int right) {
+    MotorController::GetInstance().Drive(left, right);
+}
+static void RemoteStop() {
+    MotorController::GetInstance().DriveStop();
+}
+static void RemoteArm(int left, int right) {
+    g_manual_arm_hold.store(true);   // 手机手动姿态不被 idle/说话状态动画覆盖
+    if (g_state_anim_actions != nullptr) {
+        g_state_anim_actions->QueueArmPose(left, right);
+    }
+}
+static void RemoteEmotion(const char* name) {
+    g_manual_arm_hold.store(false);  // 情绪/舞蹈重新接管双臂
+    MotorController::GetInstance().Emotion(name);
+    if (g_state_anim_actions != nullptr) {
+        g_state_anim_actions->PlayAnimation(name);
+    }
+}
+static void RemoteFlash(bool on) {
+    if (g_state_anim_actions != nullptr) {
+        g_state_anim_actions->Send(-1, -1, on ? 1 : 0);
+    }
+}
+static std::string RemoteCameraBase() {
+    // 从当前从机动作 URL 派生主机地址（含运行时 set_camera_url 改过的 IP）
+    std::string url = g_state_anim_actions != nullptr
+                    ? g_state_anim_actions->ActionUrl() : std::string(NETWORK_CAMERA_URL);
+    size_t pos = url.find("://");
+    if (pos == std::string::npos) return "";
+    size_t slash = url.find('/', pos + 3);
+    return slash == std::string::npos ? url : url.substr(0, slash);
+}
+static std::string RemoteStatusJson() {
+    const char* st = "其他";
+    switch (Application::GetInstance().GetDeviceState()) {
+        case kDeviceStateStarting:         st = "启动中"; break;
+        case kDeviceStateWifiConfiguring:  st = "配网中"; break;
+        case kDeviceStateIdle:             st = "待机"; break;
+        case kDeviceStateConnecting:       st = "连接中"; break;
+        case kDeviceStateListening:        st = "聆听"; break;
+        case kDeviceStateSpeaking:         st = "说话"; break;
+        case kDeviceStateUpgrading:        st = "升级中"; break;
+        case kDeviceStateActivating:       st = "激活中"; break;
+        default: break;
+    }
+    auto& mc = MotorController::GetInstance();
+    auto& bat = BatteryMonitor::GetInstance();
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "{\"motor\":\"%s\",\"battery\":%d,\"charging\":%s,\"state\":\"%s\"}",
+             mc.Status(), bat.GetLevel(), bat.IsCharging() ? "true" : "false", st);
+    return std::string(buf);
 }
 
 class VoiceTrackedCarBoard : public WifiBoard {
@@ -562,6 +620,17 @@ public:
                      url.c_str(), rotation, camera_actions_->ActionUrl().c_str());
         }
         InitializeTools();
+
+        // 手机局域网遥控服务（:8080）：只注入回调，复用 MCP 同一套底层动作接口
+        PhoneRemote::Handlers rh;
+        rh.drive = RemoteDrive;
+        rh.stop = RemoteStop;
+        rh.arm = RemoteArm;
+        rh.emotion = RemoteEmotion;
+        rh.flash = RemoteFlash;
+        rh.camera_base_url = RemoteCameraBase;
+        rh.status_json = RemoteStatusJson;
+        PhoneRemote::GetInstance().Initialize(rh);
     }
 
     virtual Led* GetLed() override {

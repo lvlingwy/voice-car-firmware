@@ -50,6 +50,11 @@ public:
     // 单条动作便捷接口
     void Move(int left_duty, int right_duty, uint32_t duration_ms);
 
+    // 手机摇杆连续差速：清旧脚本、屏蔽状态联动、直接写 PWM；
+    // 需持续在 700ms 内重复调用，否则 PlayTask/看门狗会收回控制权。
+    void Drive(int left_duty, int right_duty);
+    void DriveStop();   // 结束摇杆控制：停车并恢复对话状态联动
+
     // ---- 情绪/状态动画（动作脚本，非阻塞播放）----
     void WakeUpStep();  // 唤醒小步：前进一小步 → 停 → 退回原位（与双臂平举同步）
     void WakeUp();      // 唤醒：前后试探 + 原地转圈
@@ -102,6 +107,7 @@ private:
     StateAnimationCallback state_animation_callback_ = nullptr;  // 状态->头臂动画回调
     DeviceState   last_state_ = kDeviceStateUnknown; // 上次联动状态，用于识别 idle→唤醒边沿
     TickType_t    external_action_until_; // 外部动作抑制截止 tick
+    TickType_t    manual_drive_until_ = 0;// 手机摇杆接管截止 tick（期间脚本不覆盖 PWM）
 };
 
 #endif // MOTOR_CONTROLLER_H
