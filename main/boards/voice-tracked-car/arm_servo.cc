@@ -149,7 +149,9 @@ void ArmServo::Initialize() {
         ESP_LOGE(TAG, "舵机命令队列创建失败");
         return;
     }
-    xTaskCreate(Task, "arm_servo", 3072, this, 3, nullptr);
+    // 优先级 1：低于 opus_codec/显示(2)、motor_state(3)、audio_output(4)，
+    // 绝不抢占音频与显示任务；舵机 20ms 步进对调度延迟不敏感。
+    xTaskCreate(Task, "arm_servo", 3072, this, 1, nullptr);
     ESP_LOGI(TAG, "本地双臂舵机就绪: L=GPIO%d/R=GPIO%d, timer=%d, 50Hz, 开机下垂",
              (int)ARM_SERVO_LEFT_GPIO, (int)ARM_SERVO_RIGHT_GPIO, (int)ARM_SERVO_TIMER);
 }
@@ -213,9 +215,16 @@ void ArmServo::Task(void* arg) {
         self->right_lift_.store(std::clamp(right_servo, 20, 160));
     };
 
+    // 【关键】ESP-IDF 默认 CONFIG_FREERTOS_HZ=100（10ms/tick），
+    // pdMS_TO_TICKS(5) == 0，vTaskDelay(0) 只做 taskYIELD 而不阻塞！
+    // 原实现会忙等占满一个核，导致 IDLE0 无法喂狗（task_wdt）并饿死
+    // 低优先级的 OLED 刷新与 opus_codec 解码。改为阻塞等队列至少 1 tick，
+    // 有命令立即唤醒、空闲时完全让出 CPU。
+    const TickType_t wait_ticks = pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1;
     while (true) {
         Command cmd;
-        while (xQueueReceive(self->cmd_queue_, &cmd, 0) == pdTRUE) {
+        bool has_cmd = (xQueueReceive(self->cmd_queue_, &cmd, wait_ticks) == pdTRUE);
+        while (has_cmd) {
             if (cmd.kind == 0) {
                 anim_idx = -1;                 // 手动姿态立即取消动画
                 set_lift_target(cmd.left, cmd.right);
@@ -229,6 +238,7 @@ void ArmServo::Task(void* arg) {
                     set_lift_target(f.left, f.right);
                 }
             }
+            has_cmd = (xQueueReceive(self->cmd_queue_, &cmd, 0) == pdTRUE);
         }
 
         int64_t now = esp_timer_get_time();
@@ -263,6 +273,6 @@ void ArmServo::Task(void* arg) {
                 report_lift();
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        // 无需再 vTaskDelay：上方 xQueueReceive 已阻塞至少 1 tick
     }
 }
