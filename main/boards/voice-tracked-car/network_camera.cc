@@ -1,6 +1,6 @@
 #include "network_camera.h"
 #include "board.h"
-#include "camera_actions.h"   // CameraBusLock：与 /action 串行访问 ESP32-CAM 从机
+#include "camera_actions.h"   // CameraBusLock：与 /led、/report 串行访问 ESP32-CAM 从机
 #include "system_info.h"
 #include "jpeg_to_image.h"
 #include "image_to_jpeg.h"
@@ -48,7 +48,7 @@ bool NetworkCamera::Capture() {
 
     int64_t start = esp_timer_get_time();
     {
-        // 从机 WebServer 单线程，取图时不能有 /action 并发，否则相互阻塞或错包
+        // 从机 WebServer 单线程，取图时不能有 /led、/report 并发，否则相互阻塞或错包
         CameraBusLock bus_lock(6000);
         if (!bus_lock.Acquired()) {
             ESP_LOGE(TAG, "Camera bus busy, skip capture");
@@ -286,5 +286,8 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
     }
     std::string result = http->ReadAll();
     http->Close();
+    // 主动限流：成功上传后也设 6 秒最小间隔，防止连续唤醒/连续提问把云端额度打满触发 429；
+    // 若云端仍返回 429，上面的分支会按 Retry-After 覆盖为更长的冷却（5~600s）。
+    rate_limit_until_us_ = esp_timer_get_time() + 6000000LL;
     return result;
 }

@@ -14,7 +14,7 @@
 #include "camera_actions.h"
 #include "face_display.h"
 #include "battery_monitor.h"
-#include "phone_remote.h"
+#include "arm_servo.h"
 #include "settings.h"
 
 #include <cstdio>
@@ -30,8 +30,8 @@
 #define TAG "VoiceTrackedCar"
 
 // ============ 双臂状态联动 + 语调交叉摆臂 + 安静直接放下 ============
-// 角度语义：抬举角 20=下垂 / 90=平举 / 160=高举（从机内部自动镜像左臂舵机，
-//           主控绝不能再做 180-angle，否则左臂会被镜像两次）。
+// 角度语义：抬举角 20=下垂 / 90=平举 / 160=高举（主控 ArmServo 内部做唯一一次左臂镜像，
+//           其余代码绝不能再做 180-angle，否则左臂会被镜像两次）。
 // 编排（2026-12-28 修订）：
 //   待机 idle        -> 20,20 自然下垂
 //   唤醒 idle→conn/listen -> 底盘前进一小步(75%/650ms)+退回，双臂平举 90,90
@@ -122,7 +122,7 @@ static void SpeechArmTask(void* arg) {
         vTaskDelay(pdMS_TO_TICKS(300));
 #if STATE_ARM_ANIMATIONS
         if (g_manual_arm_hold.load() || g_state_anim_actions == nullptr ||
-            MotorController::GetInstance().IsActive()) {   // 情绪/跳舞期间不抢从机动画
+            MotorController::GetInstance().IsActive()) {   // 情绪/跳舞期间不抢本地动画
             ema = 0.0f;
             last_left = last_right = -1;
             continue;
@@ -152,7 +152,7 @@ static void SpeechArmTask(void* arg) {
             }
         } else if (st == kDeviceStateListening) {
             // 聆听状态不做任何手臂动作（不因麦克风声音抬臂、不分段晃臂）；
-            // 仅在安静超过 1.5s 后发一条 @20,20，由从机 200°/s 平滑追踪一次连贯放下。
+            // 仅在安静超过 1.5s 后发一条 20,20，由主控 ArmServo 200°/s 平滑追踪一次连贯放下。
             g_speech_level.exchange(0);
             if (now >= g_arm_intro_until.load() &&
                 (now - g_quiet_since.load()) > pdMS_TO_TICKS(1500) &&
@@ -171,60 +171,33 @@ static void SpeechArmTask(void* arg) {
     }
 }
 
-// ============ 手机遥控桥接（复用现有电机/从机接口，不动小智核心代码） ============
-static void RemoteDrive(int left, int right) {
-    MotorController::GetInstance().Drive(left, right);
-}
-static void RemoteStop() {
-    MotorController::GetInstance().DriveStop();
-}
-static void RemoteArm(int left, int right) {
-    g_manual_arm_hold.store(true);   // 手机手动姿态不被 idle/说话状态动画覆盖
-    if (g_state_anim_actions != nullptr) {
-        g_state_anim_actions->QueueArmPose(left, right);
+// ============ 小车状态上报给从机网页（2 秒一次，主控发起、从机零轮询） ============
+static const char* DeviceStateCode(DeviceState st) {
+    switch (st) {
+        case kDeviceStateStarting:        return "starting";
+        case kDeviceStateWifiConfiguring: return "wifi_config";
+        case kDeviceStateIdle:            return "idle";
+        case kDeviceStateConnecting:      return "connecting";
+        case kDeviceStateListening:       return "listening";
+        case kDeviceStateSpeaking:        return "speaking";
+        case kDeviceStateUpgrading:       return "upgrading";
+        case kDeviceStateActivating:      return "activating";
+        default:                          return "other";
     }
 }
-static void RemoteEmotion(const char* name) {
-    g_manual_arm_hold.store(false);  // 情绪/舞蹈重新接管双臂
-    MotorController::GetInstance().Emotion(name);
-    if (g_state_anim_actions != nullptr) {
-        g_state_anim_actions->PlayAnimation(name);
+static void StateReportTask(void* arg) {
+    (void)arg;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        if (g_state_anim_actions == nullptr || Board::GetInstance().GetNetwork() == nullptr) {
+            continue;
+        }
+        auto& bat = BatteryMonitor::GetInstance();
+        g_state_anim_actions->ReportCarState(
+            bat.GetLevel(), bat.IsCharging(),
+            DeviceStateCode(Application::GetInstance().GetDeviceState()),
+            MotorController::GetInstance().Status());
     }
-}
-static void RemoteFlash(bool on) {
-    if (g_state_anim_actions != nullptr) {
-        g_state_anim_actions->Send(-1, -1, on ? 1 : 0);
-    }
-}
-static std::string RemoteCameraBase() {
-    // 从当前从机动作 URL 派生主机地址（含运行时 set_camera_url 改过的 IP）
-    std::string url = g_state_anim_actions != nullptr
-                    ? g_state_anim_actions->ActionUrl() : std::string(NETWORK_CAMERA_URL);
-    size_t pos = url.find("://");
-    if (pos == std::string::npos) return "";
-    size_t slash = url.find('/', pos + 3);
-    return slash == std::string::npos ? url : url.substr(0, slash);
-}
-static std::string RemoteStatusJson() {
-    const char* st = "其他";
-    switch (Application::GetInstance().GetDeviceState()) {
-        case kDeviceStateStarting:         st = "启动中"; break;
-        case kDeviceStateWifiConfiguring:  st = "配网中"; break;
-        case kDeviceStateIdle:             st = "待机"; break;
-        case kDeviceStateConnecting:       st = "连接中"; break;
-        case kDeviceStateListening:        st = "聆听"; break;
-        case kDeviceStateSpeaking:         st = "说话"; break;
-        case kDeviceStateUpgrading:        st = "升级中"; break;
-        case kDeviceStateActivating:       st = "激活中"; break;
-        default: break;
-    }
-    auto& mc = MotorController::GetInstance();
-    auto& bat = BatteryMonitor::GetInstance();
-    char buf[160];
-    snprintf(buf, sizeof(buf),
-             "{\"motor\":\"%s\",\"battery\":%d,\"charging\":%s,\"state\":\"%s\"}",
-             mc.Status(), bat.GetLevel(), bat.IsCharging() ? "true" : "false", st);
-    return std::string(buf);
 }
 
 class VoiceTrackedCarBoard : public WifiBoard {
@@ -352,16 +325,16 @@ private:
         MotorController::GetInstance().Move(L, R, duration);
     }
 
-    // 情绪动作：底盘脚本 + 从机双臂动画序列联动
-    // 底盘由电机控制器非阻塞脚本播放（含转向摆动）；双臂经一条 HTTP 交给 ESP32-CAM 从机按时轴播放。
-    // 情绪名与从机动画名一一对应（dance/happy/love/curious/angry/shy/sad/wakeup）。
+    // 情绪动作：底盘脚本 + 主控本地双臂动画序列联动（零 HTTP、同时间轴对齐）
+    // 底盘由电机控制器非阻塞脚本播放；双臂由 ArmServo 同一时间轴按时轴逐帧执行。
+    // 情绪名与 ArmServo 动画表一一对应（dance/happy/love/curious/angry/shy/sad/wakeup）。
     void PlayEmotion(const std::string& emotion) {
         // 情绪/跳舞为主动动作，解除手动姿态保持，由动画重新接管双臂
         g_manual_arm_hold.store(false);
         MotorController::GetInstance().Emotion(emotion.c_str());
         if (camera_actions_ == nullptr) return;
         camera_actions_->PlayAnimation(emotion.c_str());
-        // 从机动画播完自动回中位；底盘脚本播完自动停车，二者时长已在动画表里对齐。
+        // 本地动画播完自动双臂下垂；底盘脚本播完自动停车，二者时长已在动画表里对齐。
     }
 
     // ========================================================================
@@ -429,7 +402,7 @@ private:
             "shy(害羞退缩)/dance(民族舞风格慢舞，约10秒含缓慢转整圈)/wakeup(唤醒打招呼:前后轻探+左右张望)。"
             "当用户表达情绪(如'我好开心''我有点难过')、要求'跳舞/表演'，"
             "或被唤醒打招呼时，在合适语境主动调用此工具让机器人用动作回应。"
-            "本工具会让底盘与摄像头从机上的双臂温柔联动表演一段完整动画"
+            "本工具会让底盘与主控上的双臂温柔联动表演一段完整动画"
             "（dance 约 10 秒民族舞风格：起势垂臂→平举→缓慢转满一圈→双臂高举→缓缓收势，动作轻柔不剧烈）。",
             PropertyList({
                 Property("emotion", kPropertyTypeString),
@@ -453,13 +426,13 @@ private:
                     return std::string("invalid url");
                 }
                 network_camera_->SetCaptureUrl(url);
-                camera_actions_->SetCaptureUrl(url);  // 同步更新动作主机地址
+                camera_actions_->SetCaptureUrl(url);  // 同步更新从机主机地址（补光灯/状态上报）
                 Settings settings("voice_car", true);
                 settings.SetString("camera_url", url);
                 return std::string("camera url set: ") + url;
             });
 
-        // ---- 转向与双臂（转向交给底盘，双臂交给 ESP32-CAM 从机）----
+        // ---- 转向与双臂（全部由主控底盘与本地 ArmServo 执行）----
         mcp.AddTool(
             "self.car.head_turn",
             "通过底盘两轮差速原地转向改变机器人身体朝向以看向某侧。"
@@ -486,9 +459,9 @@ private:
 
         mcp.AddTool(
             "self.car.arm_action",
-            "控制机器人双臂动作（摄像头从机上的两个舵机）。left/right 为「抬举角度」，范围 20~160："
+            "控制机器人双臂动作（主控板上的两个 SG90 舵机）。left/right 为「抬举角度」，范围 20~160："
             "20=自然下垂（放下该手）、90=水平前平举、160=高举（举起该手）。"
-            "left 对应机器人的左手、right 对应机器人的右手（从机内部已做左右舵机镜像，直接填即可）。"
+            "left 对应机器人的左手、right 对应机器人的右手（主控 ArmServo 内部已做唯一一次镜像，直接填即可）。"
             "只动一只手时只传对应参数，另一只传 -1 表示保持原姿态不变（不要把另一只设成 20）："
             "用户说'举起左手'设 left=160,right=-1；'放下左手'设 left=20,right=-1；"
             "'举起右手'设 right=160,left=-1；'放下右手'设 right=20,left=-1；"
@@ -500,8 +473,8 @@ private:
                 Property("right", kPropertyTypeInteger, -1, -1, 160),
             }),
             [this](const PropertyList& p) -> ReturnValue {
-                // 重要：从机 handleAction 内部已做 ARM_TO_SERVO_LEFT(a)=180-a 的镜像，
-                // 主控这里必须直接传「抬举角」，绝不可再取 180-angle（会造成左臂二次镜像、方向全反）。
+                // 重要：ArmServo::SetDuty 内部已做唯一一次左臂镜像（180-a），
+                // 这里必须直接传「抬举角」，绝不可再取 180-angle（会造成左臂二次镜像、方向全反）。
                 int left = p["left"].value<int>();
                 int right = p["right"].value<int>();
                 g_manual_arm_hold.store(true);   // 保持姿态，直到下一次 arm_action 或情绪/跳舞
@@ -608,7 +581,7 @@ public:
             int rotation = settings.GetInt("camera_rotation", CAMERA_ROTATION_DEFAULT);
             network_camera_ = new NetworkCamera(url);
             network_camera_->SetRotation(rotation);
-            camera_actions_ = new CameraActions(url);  // 双臂/补光灯经从机 HTTP 执行
+            camera_actions_ = new CameraActions(url);  // 本地双臂 + 从机补光灯/状态代理
             g_state_anim_actions = camera_actions_;    // 供对话状态联动与语调驱动使用
             MotorController::GetInstance().SetStateAnimationCallback(OnStateAnimation);
             static bool speech_arm_started = false;
@@ -621,16 +594,12 @@ public:
         }
         InitializeTools();
 
-        // 手机局域网遥控服务（:8080）：只注入回调，复用 MCP 同一套底层动作接口
-        PhoneRemote::Handlers rh;
-        rh.drive = RemoteDrive;
-        rh.stop = RemoteStop;
-        rh.arm = RemoteArm;
-        rh.emotion = RemoteEmotion;
-        rh.flash = RemoteFlash;
-        rh.camera_base_url = RemoteCameraBase;
-        rh.status_json = RemoteStatusJson;
-        PhoneRemote::GetInstance().Initialize(rh);
+        // 定时把小车状态推给从机网页（手机连从机 IP 即可同时看视频与状态）
+        static bool state_report_started = false;
+        if (!state_report_started) {
+            state_report_started = true;
+            xTaskCreate(StateReportTask, "state_report", 4096, nullptr, 2, nullptr);
+        }
     }
 
     virtual Led* GetLed() override {

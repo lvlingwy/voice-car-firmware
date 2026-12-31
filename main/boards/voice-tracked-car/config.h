@@ -100,6 +100,29 @@
 #define MOTOR_PWM_FREQ_HZ      5000
 #define MOTOR_PWM_RESOLUTION   LEDC_TIMER_10_BIT
 
+// ============================================================================
+//  双臂舵机（2×SG90，2026-12-31 从 ESP32-CAM 从机迁移到主控）
+// ============================================================================
+//  左臂信号 -> GPIO17，右臂信号 -> GPIO18；LEDC_TIMER_1 + CHANNEL_4/5，
+//  与电机（TIMER_0 / CH0~3）完全隔离，50Hz / 13bit（约 0.11°/级）。
+//  【电源要点】舵机电源接电机/舵机那一路 5V/4A（绝不从主控板 5V 脚取电），
+//  在舵机电源入口就近并 1000µF 电解 + 0.1µF 陶瓷储能去耦，与主控单点共地；
+//  信号线串 100~330Ω 并远离电机线，抑制 SG90 启动/堵转瞬态拉塌主控电压。
+#define ARM_SERVO_LEFT_GPIO     GPIO_NUM_17
+#define ARM_SERVO_RIGHT_GPIO    GPIO_NUM_18
+#define ARM_SERVO_TIMER         LEDC_TIMER_1
+#define ARM_SERVO_LEFT_CHANNEL  LEDC_CHANNEL_4
+#define ARM_SERVO_RIGHT_CHANNEL LEDC_CHANNEL_5
+#define ARM_SERVO_FREQ_HZ       50
+#define ARM_SERVO_RESOLUTION    LEDC_TIMER_13_BIT
+#define ARM_SERVO_MIN_US        500     // 0° 脉宽
+#define ARM_SERVO_MAX_US        2400    // 180° 脉宽
+#define ARM_SERVO_LIMIT_MIN     10      // 软件限幅，防机械顶死
+#define ARM_SERVO_LIMIT_MAX     170
+#define ARM_SERVO_STEP_MS       20      // 普通姿态：20ms/4° ≈ 200°/s
+#define ARM_SERVO_STEP_DEG      4
+#define ARM_ANIM_STEP_DEG       5       // 动画播放：20ms/5° ≈ 250°/s
+
 // 对话状态切换时是否联动从机双臂动画（听/说/想/回中）/ 并触发轮子微动作回调。
 // 0 = 关闭状态联动，仅保留显式"抬手/挥手/情绪"动作：
 //   排查重启/从机发烫时的降载档——每次听/说/想切换都不再让两只 SG90 来回摆动，
