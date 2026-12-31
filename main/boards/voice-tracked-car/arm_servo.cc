@@ -131,7 +131,6 @@ void ArmServo::Initialize() {
         ch.gpio_num   = pin;
         ch.speed_mode = LEDC_LOW_SPEED_MODE;
         ch.channel    = channel;
-        ch.intr_type  = LEDC_INTR_DISABLE;
         ch.timer_sel  = ARM_SERVO_TIMER;
         ch.duty       = 0;
         ch.hpoint     = 0;
@@ -159,7 +158,7 @@ void ArmServo::QueueCommand(QueueHandle_t q, const Command& cmd) {
     if (q == nullptr) return;
     if (xQueueSend(q, &cmd, 0) != pdTRUE) {
         Command dropped;
-        if (xQueueReceive(q, dropped, 0) == pdTRUE) {
+        if (xQueueReceive(q, &dropped, 0) == pdTRUE) {
             xQueueSend(q, &cmd, 0);
         }
     }
