@@ -44,8 +44,8 @@ private:
 
     struct Command {
         uint8_t kind;          // 0=姿态, 1=动画
-        int8_t  left;          // 抬举角，-1=保持
-        int8_t  right;
+        int16_t left;          // 抬举角 -1=保持，范围 20~160（int8_t 会令 160 溢出为 -96）
+        int16_t right;
         char    name[24];
     };
 

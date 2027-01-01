@@ -169,8 +169,8 @@ void ArmServo::QueueCommand(QueueHandle_t q, const Command& cmd) {
 void ArmServo::SetPose(int left_lift, int right_lift) {
     Command cmd = {};
     cmd.kind  = 0;
-    cmd.left  = (int8_t)(left_lift >= 0 ? ClampLift(left_lift) : -1);
-    cmd.right = (int8_t)(right_lift >= 0 ? ClampLift(right_lift) : -1);
+    cmd.left  = (int16_t)(left_lift >= 0 ? ClampLift(left_lift) : -1);
+    cmd.right = (int16_t)(right_lift >= 0 ? ClampLift(right_lift) : -1);
     QueueCommand(cmd_queue_, cmd);
 }
 
@@ -227,6 +227,7 @@ void ArmServo::Task(void* arg) {
         while (has_cmd) {
             if (cmd.kind == 0) {
                 anim_idx = -1;                 // 手动姿态立即取消动画
+                ESP_LOGI(TAG, "ArmPose: left=%d right=%d", cmd.left, cmd.right);
                 set_lift_target(cmd.left, cmd.right);
             } else {
                 int idx = FindAnim(cmd.name);
