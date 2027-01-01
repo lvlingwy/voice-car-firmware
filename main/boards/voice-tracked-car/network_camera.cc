@@ -1,16 +1,10 @@
 #include "network_camera.h"
 #include "board.h"
-#include "camera_actions.h"   // CameraBusLock：与 /led、/report 串行访问 ESP32-CAM 从机
 #include "system_info.h"
-#include "jpeg_to_image.h"
-#include "image_to_jpeg.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <esp_heap_caps.h>
 #include <algorithm>
-#include <cstddef>
-#include <cstdlib>
 #include <cstring>
 
 #define TAG "NetworkCamera"
@@ -47,130 +41,33 @@ bool NetworkCamera::Capture() {
     }
 
     int64_t start = esp_timer_get_time();
-    {
-        // 从机 WebServer 单线程，取图时不能有 /led、/report 并发，否则相互阻塞或错包
-        CameraBusLock bus_lock(6000);
-        if (!bus_lock.Acquired()) {
-            ESP_LOGE(TAG, "Camera bus busy, skip capture");
-            return false;
-        }
-        auto http = network->CreateHttp(5);
-        http->SetTimeout(5000);   // 与 CameraBusLock(6000) 对齐：锁内 HTTP 最多 5s，绝不长时间占锁
-        if (!auth_header_.empty()) {
-            http->SetHeader("Authorization", auth_header_);
-        }
-        auto opened = http->Open("GET", capture_url_);
-        if (!opened) {
-            ESP_LOGE(TAG, "GET capture failed: %s", opened.error().ToString().c_str());
-            http->Close();
-            return false;
-        }
-        auto status = http->GetStatusCode();
-        if (!status || *status != 200) {
-            ESP_LOGE(TAG, "Capture HTTP status error: %d", status ? *status : -1);
-            http->Close();
-            return false;
-        }
-
-        std::string body = http->ReadAll();
-        http->Close();
-        if (body.empty()) {
-            ESP_LOGE(TAG, "Capture returned empty body");
-            return false;
-        }
-        jpeg_.assign(body.begin(), body.end());
+    auto http = network->CreateHttp(3);
+    if (!auth_header_.empty()) {
+        http->SetHeader("Authorization", auth_header_);
     }
+    auto opened = http->Open("GET", capture_url_);
+    if (!opened) {
+        ESP_LOGE(TAG, "GET capture failed: %s", opened.error().ToString().c_str());
+        http->Close();
+        return false;
+    }
+    auto status = http->GetStatusCode();
+    if (!status || *status != 200) {
+        ESP_LOGE(TAG, "Capture HTTP status error: %d", status ? *status : -1);
+        http->Close();
+        return false;
+    }
+
+    std::string body = http->ReadAll();
+    http->Close();
+    if (body.empty()) {
+        ESP_LOGE(TAG, "Capture returned empty body");
+        return false;
+    }
+    jpeg_.assign(body.begin(), body.end());
     ESP_LOGI(TAG, "Captured %u bytes in %ld ms from %s",
              (unsigned)jpeg_.size(), (long)((esp_timer_get_time() - start) / 1000),
              capture_url_.c_str());
-
-    // 摄像头板横装时画面会倾斜，按配置顺时针旋转后再上传（rotation=0 时零开销跳过）。
-    // 旋转放在锁外：它是主控本地 CPU 运算，不占用从机 HTTP 通道。
-    if (!RotateFrameIfNeeded()) {
-        ESP_LOGW(TAG, "Rotation failed; uploading original frame");
-    }
-    return true;
-}
-
-void NetworkCamera::SetRotation(int degrees) {
-    if (degrees == 0 || degrees == 90 || degrees == 180 || degrees == 270) {
-        rotation_ = degrees;
-        ESP_LOGI(TAG, "Rotation set to %d degrees", rotation_);
-    } else {
-        ESP_LOGW(TAG, "Ignored invalid rotation %d (only 0/90/180/270)", degrees);
-    }
-}
-
-bool NetworkCamera::RotateFrameIfNeeded() {
-    if (rotation_ == 0 || jpeg_.empty()) {
-        return true;  // 不需要旋转，视为成功
-    }
-
-    uint8_t* rgb = nullptr;
-    size_t rgb_len = 0, width = 0, height = 0, stride = 0;
-    esp_err_t err = jpeg_to_image(jpeg_.data(), jpeg_.size(),
-                                  &rgb, &rgb_len, &width, &height, &stride);
-    if (err != ESP_OK || rgb == nullptr) {
-        ESP_LOGE(TAG, "Decode for rotation failed: 0x%x", (int)err);
-        return false;
-    }
-
-    // jpeg_to_image 输出紧凑 RGB565_LE（stride = width*2，已去掉对齐填充）。
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(rgb);
-    const size_t new_w = (rotation_ == 90 || rotation_ == 270) ? height : width;
-    const size_t new_h = (rotation_ == 90 || rotation_ == 270) ? width : height;
-    const size_t rotated_bytes = new_w * new_h * 2;
-    uint8_t* rotated = static_cast<uint8_t*>(heap_caps_malloc(rotated_bytes, MALLOC_CAP_8BIT));
-    if (rotated == nullptr) {
-        ESP_LOGE(TAG, "Alloc rotated buffer failed (%u bytes)", (unsigned)rotated_bytes);
-        heap_caps_free(rgb);
-        return false;
-    }
-    uint16_t* dst = reinterpret_cast<uint16_t*>(rotated);
-
-    // 逐像素映射到目标坐标（顺时针旋转）。switch 移出内层循环，按角度走连续指针步进。
-    const uint16_t* row = src;
-    if (rotation_ == 90) {
-        for (size_t y = 0; y < height; ++y, row += width) {
-            for (size_t x = 0; x < width; ++x) {
-                dst[x * new_w + (height - 1 - y)] = row[x];
-            }
-        }
-    } else if (rotation_ == 270) {
-        for (size_t y = 0; y < height; ++y, row += width) {
-            for (size_t x = 0; x < width; ++x) {
-                dst[(width - 1 - x) * new_w + y] = row[x];
-            }
-        }
-    } else if (rotation_ == 180) {
-        uint16_t* drow = dst + (height - 1) * new_w + (width - 1);
-        for (size_t y = 0; y < height; ++y, row += width, drow -= new_w) {
-            for (size_t x = 0; x < width; ++x) {
-                drow[-static_cast<ptrdiff_t>(x)] = row[x];
-            }
-        }
-    } else {
-        memcpy(dst, src, rotated_bytes);
-    }
-    heap_caps_free(rgb);
-
-    // 编码回 JPEG（quality 80），替换原始帧。
-    uint8_t* out_jpeg = nullptr;
-    size_t out_len = 0;
-    bool ok = image_to_jpeg(rotated, rotated_bytes,
-                            static_cast<uint16_t>(new_w), static_cast<uint16_t>(new_h),
-                            V4L2_PIX_FMT_RGB565, 80, &out_jpeg, &out_len);
-    heap_caps_free(rotated);
-    if (!ok || out_jpeg == nullptr || out_len == 0) {
-        ESP_LOGE(TAG, "Encode rotated frame failed");
-        free(out_jpeg);
-        return false;
-    }
-
-    jpeg_.assign(out_jpeg, out_jpeg + out_len);
-    free(out_jpeg);  // image_to_jpeg 用 malloc_psram 分配，与 free 配对
-    ESP_LOGI(TAG, "Frame rotated %d°: %ux%u, %u bytes",
-             rotation_, (unsigned)new_w, (unsigned)new_h, (unsigned)jpeg_.size());
     return true;
 }
 
@@ -197,15 +94,6 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
     }
     if (jpeg_.empty()) {
         return std::unexpected("No frame captured (call Capture first)");
-    }
-    // 云端视觉接口 429 限流冷却期：不再发请求，直接告诉模型还要等多久，
-    // 避免模型失败后立刻重试（会继续累加计数、把限流越拖越长）。
-    int64_t now_us = esp_timer_get_time();
-    if (now_us < rate_limit_until_us_) {
-        int remain_s = static_cast<int>((rate_limit_until_us_ - now_us + 999999LL) / 1000000LL);
-        ESP_LOGW(TAG, "Explain skipped: rate-limit cooldown, %d s left", remain_s);
-        return std::unexpected("视觉识别服务限流冷却中，还需约 " + std::to_string(remain_s) +
-                               " 秒才能再次上传，请稍等后再试");
     }
 
     const std::string boundary = "----ESP32_CAMERA_BOUNDARY";
@@ -262,32 +150,11 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
 
     auto status_code = http->GetStatusCode();
     if (!status_code || *status_code != 200) {
-        int code = status_code ? *status_code : -1;
-        if (code == 429) {
-            // 云端限流（Too Many Requests）。优先用响应里的 Retry-After（秒），否则默认 30 秒。
-            int wait_s = 30;
-            std::string ra = http->GetResponseHeader("Retry-After");
-            if (!ra.empty()) {
-                char* end = nullptr;
-                long v = strtol(ra.c_str(), &end, 10);
-                if (end != ra.c_str() && v > 0) wait_s = static_cast<int>(v);
-            }
-            if (wait_s < 5) wait_s = 5;
-            if (wait_s > 600) wait_s = 600;
-            rate_limit_until_us_ = esp_timer_get_time() + static_cast<int64_t>(wait_s) * 1000000LL;
-            http->Close();
-            ESP_LOGW(TAG, "Explain rate limited (429), cooldown %d s", wait_s);
-            return std::unexpected("视觉识别服务限流（HTTP 429，请求太频繁），请约 " +
-                                   std::to_string(wait_s) + " 秒后再让我看");
-        }
-        ESP_LOGE(TAG, "Explain upload status: %d", code);
+        ESP_LOGE(TAG, "Explain upload status: %d", status_code ? *status_code : -1);
         http->Close();
-        return std::unexpected("Failed to upload photo (HTTP " + std::to_string(code) + ")");
+        return std::unexpected("Failed to upload photo");
     }
     std::string result = http->ReadAll();
     http->Close();
-    // 主动限流：成功上传后也设 6 秒最小间隔，防止连续唤醒/连续提问把云端额度打满触发 429；
-    // 若云端仍返回 429，上面的分支会按 Retry-After 覆盖为更长的冷却（5~600s）。
-    rate_limit_until_us_ = esp_timer_get_time() + 6000000LL;
     return result;
 }

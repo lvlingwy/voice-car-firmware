@@ -7,8 +7,7 @@
 #include <esp_lcd_panel_ops.h>
 
 class OledDisplay : public LvglDisplay {
-protected:
-    // 供派生类（如 FaceDisplay）按设备状态控制底层小脸/文字层
+private:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
 

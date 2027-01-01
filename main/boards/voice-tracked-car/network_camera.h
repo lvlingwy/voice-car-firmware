@@ -3,7 +3,6 @@
 
 #include "camera.h"
 
-#include <cstdint>
 #include <cstddef>
 #include <expected>
 #include <string>
@@ -20,7 +19,7 @@
 // 大模型会像使用本地摄像头一样使用它，语音问"看看前面是什么"即可触发。
 class NetworkCamera : public Camera {
 public:
-    // capture_url: 从机单帧 JPEG 地址，例如 http://192.168.10.110/capture
+    // capture_url: 从机单帧 JPEG 地址，例如 http://192.168.1.50/capture
     // user/pass: CameraWebServer 的 HTTP Basic 认证（默认 admin/admin，留空则不发送）
     NetworkCamera(const std::string& capture_url,
                   const std::string& user = "",
@@ -41,15 +40,7 @@ public:
     bool HasFrame() const { return !jpeg_.empty(); }
     void SetCaptureUrl(const std::string& url) { capture_url_ = url; }
 
-    // 上传前把画面顺时针旋转指定角度，适配摄像头板横装导致的 90° 倾斜。
-    // 仅接受 0 / 90 / 180 / 270，其他值会被忽略（保持当前值）。
-    void SetRotation(int degrees);
-    int  GetRotation() const { return rotation_; }
-
 private:
-    // 把 jpeg_ 原地替换为旋转后的 JPEG；rotation_==0 时直接返回不处理。
-    bool RotateFrameIfNeeded();
-
     std::string capture_url_;
     std::string auth_header_;
     std::string explain_url_;
@@ -57,8 +48,6 @@ private:
     std::vector<uint8_t> jpeg_;   // 最近一帧 JPEG
     bool hmirror_ = false;
     bool vflip_ = false;
-    int  rotation_ = 0;           // 顺时针旋转角度：0/90/180/270
-    int64_t rate_limit_until_us_ = 0;  // 429 限流冷却截止时刻（esp_timer 微秒），期间不再请求云端
 };
 
 #endif // NETWORK_CAMERA_H
