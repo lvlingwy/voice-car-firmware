@@ -29,6 +29,7 @@
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include <esp_netif.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lwip/sockets.h>
@@ -293,6 +294,9 @@ static void RemoteLogEnsureReady() {
         return;
     }
     g_remote_log_fd = fd;
+    // 降低 WiFi 发射峰值电流：11dBm（默认 20dBm 发射尖峰约 340mA+，
+    // 共用 5V->3.3V 稳压时易把 3.3V 拉到 BROWNOUT 阈值以下）
+    esp_wifi_set_max_tx_power(44);  // 单位 0.25dBm，44 = 11dBm
     xTaskCreate(RemoteLogFlushTask, "remote_log", 3072, nullptr, 2, nullptr);
     // 补报开机复位原因在独立任务上下文中发送，避免在日志回调里再发 UDP
     if (!g_boot_reason_reported) {
@@ -376,20 +380,31 @@ static std::string VisionBoxAsk(const std::string& question) {
 static void StateReportTask(void* arg) {
     (void)arg;
     uint32_t tick = 0;
+    float last_bat_v = 0.0f;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(2000));
         RemoteLogEnsureReady();
-        // 每 6 秒一条心跳：用于判断死机前最后时刻软件是否仍在运行
-        if ((++tick % 3 == 0) && g_remote_log_fd >= 0) {
+        auto& bat = BatteryMonitor::GetInstance();
+        float cur_v = bat.GetVoltage();
+        // 每 2 秒盯一次电压，出现明显下跌立刻记一条，用于定位 BROWNOUT 前瞬态
+        if (last_bat_v > 0.0f && cur_v + 0.12f < last_bat_v) {
+            ESP_LOGW(TAG, "BAT_DROP %.2fV -> %.2fV state=%s",
+                     last_bat_v, cur_v,
+                     DeviceStateCode(Application::GetInstance().GetDeviceState()));
+        }
+        last_bat_v = cur_v;
+        // 每 4 秒一条心跳：用于判断死机前最后时刻软件是否仍在运行
+        if ((++tick % 2 == 0) && g_remote_log_fd >= 0) {
             ESP_LOGI(TAG, "HEARTBEAT state=%s free_sram=%u bat=%.2fV",
                      DeviceStateCode(Application::GetInstance().GetDeviceState()),
                      static_cast<unsigned int>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                     BatteryMonitor::GetInstance().GetVoltage());
+                     cur_v);
         }
+        // 状态上报改为每 4 秒一次，减半 WiFi TX 突发次数
+        if (tick % 2 != 0) continue;
         if (g_state_anim_actions == nullptr || Board::GetInstance().GetNetwork() == nullptr) {
             continue;
         }
-        auto& bat = BatteryMonitor::GetInstance();
         g_state_anim_actions->ReportCarState(
             bat.GetLevel(), bat.IsCharging(),
             DeviceStateCode(Application::GetInstance().GetDeviceState()),
