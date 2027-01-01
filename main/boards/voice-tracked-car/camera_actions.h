@@ -7,7 +7,7 @@
 #include <freertos/task.h>
 #include <string>
 
-// 串行化主控侧访问 ESP32-CAM 从机的短 HTTP 请求（/capture、/led、/report）。
+// 串行化主控侧访问 ESP32-CAM 从机的短 HTTP 请求（/capture、/led）。
 // 从机侧 /stream 持续推流期间会独立互斥 /capture，主控不转发视频流。
 SemaphoreHandle_t CameraBusMutex();
 
@@ -22,11 +22,11 @@ private:
     bool acquired_ = false;
 };
 
-// 从机代理 + 本地双臂桥接（2026-12-31 重构）：
-//   · 双臂舵机与情绪/舞蹈动画已全部迁移到主控 ArmServo，零 HTTP、零跨板延迟；
-//   · 从机 ESP32-CAM 只做「眼睛」：/capture 单帧（云端视觉识别/人脸角色）、
-//     /stream 实时 MJPEG（手机/电脑按需查看与本地视觉分析）、/led 补光灯、/report 状态接收。
-//   · 本类保留原接口名，负责把主控状态按 2s 周期推给从机网页显示，并转发补光灯指令。
+// 从机代理 + 本地双臂桥接（精简版）：
+//   · 双臂舵机由主控 ArmServo 直接驱动，零 HTTP、零跨板延迟；
+//   · 从机 ESP32-CAM 只做「眼睛」：/capture 单帧（云端视觉识别）、
+//     /stream 实时 MJPEG（手机/电脑按需查看）、/led 补光灯。
+//   · 本类仅负责转发补光灯指令，无任何周期性网络上报。
 class CameraActions {
 public:
     // capture_url: 取图地址 http://host/capture，用于派生主机地址
@@ -45,12 +45,6 @@ public:
 
     // 异步设置双臂姿态（非阻塞，可在低栈任务调用）
     bool QueueArmPose(int left, int right);
-
-    // 异步播放本地具名动画（帧表已随 ArmServo 迁到主控）
-    bool PlayAnimation(const char* name);
-
-    // 把主控状态推送到从机 /report，供手机网页显示（ASCII 短词，无需 URL 中文编码）
-    bool ReportCarState(int battery, bool charging, const char* state, const char* motor);
 
     const std::string& HostUrl() const { return host_url_; }
     static int ClampAngle(int a);

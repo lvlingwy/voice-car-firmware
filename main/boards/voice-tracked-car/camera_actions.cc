@@ -108,19 +108,3 @@ bool CameraActions::QueueArmPose(int left, int right) {
     return true;
 }
 
-bool CameraActions::PlayAnimation(const char* name) {
-    return ArmServo::GetInstance().PlayAnimation(name);
-}
-
-bool CameraActions::ReportCarState(int battery, bool charging, const char* state, const char* motor) {
-    if (host_url_.empty()) return false;
-    char path[192];
-    int l = ArmServo::GetInstance().LeftLift();
-    int r = ArmServo::GetInstance().RightLift();
-    snprintf(path, sizeof(path),
-             "/report?bat=%d&chg=%d&state=%s&motor=%s&arm=%d/%d",
-             battery, charging ? 1 : 0,
-             state ? state : "idle", motor ? motor : "idle", l, r);
-    // 2s 一次的轻量状态同步：短超时，绝不影响 /capture 和音频线程
-    return GetWithParams(path, 1200);
-}

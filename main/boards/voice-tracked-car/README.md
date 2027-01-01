@@ -1,10 +1,7 @@
 # voice-tracked-car 桌面双轮语音机器人板卡
 
-ESP32-S3-N16R8 主控板卡，配 ESP32-CAM 纯视频服务从机与边缘盒子视觉服务。架构更新于 2027-01-01：
-**主控集中音频与全部运动（电机 + 双臂 + 状态联动），不再承担云端视觉；从机只出 `/stream` 视频，
-人脸检测/估距/视觉问答与视觉伺服统一交给边缘盒子（UDP :8889）**。
-`config.h: MAINBOARD_CLOUD_VISION_ENABLED=0` 时 `GetCamera()` 返回 `nullptr`，不注册
-`self.camera.take_photo`，从根源上杜绝摄像头占流/旋转重编码内存峰值/429 重试引起的无法唤醒与重启。
+ESP32-S3-N16R8 主控板卡，配 ESP32-CAM 纯视频服务从机。当前架构定稿于 2026-12-31：
+**主控集中全部运动（电机 + 双臂 + 状态联动 + 避障定位预留），从机只做「眼睛」**。
 
 ## 适配硬件
 - 主控：ESP32-S3（16MB Flash + 8MB PSRAM，如智赞 N16R8 DevKitC-1）
@@ -35,23 +32,22 @@ ESP32-S3-N16R8 主控板卡，配 ESP32-CAM 纯视频服务从机与边缘盒子
 | `motor_controller.cc/.h` | TC1508A 差速驱动、非阻塞动作/情绪脚本、对话联动、舞蹈时驱动双臂 |
 | `arm_servo.cc/.h` | 主控本地 50Hz 双舵机、20ms 平滑追踪、单次左臂镜像、全套情绪与 11 段舞蹈动画表（零 HTTP） |
 | `camera_actions.cc/.h` | 从机代理：`/led?on=` 补光灯、每 2s `GET /report` 状态上报；与 `/capture` 共用总线互斥锁 |
-| `network_camera.cc/.h` | 保留的小智 `Camera` 安全实现（默认不暴露）：短超时（取图 2.5s / 上传 6s）、连续失败 3 次熔断 30s、旋转前检查堆空间；6s 限流 + 429 `Retry-After` 退避 |
+| `network_camera.cc/.h` | 小智 `Camera` 接口：`Capture()` 从从机 `/capture` 取单帧 JPEG，`Explain()` 上传云端视觉理解；6s 主动限流 + 429 `Retry-After` 退避 |
 | `battery_monitor.cc/.h` | 2S 分压采样、滤波与滞回、电机动作期间冻结、充电检测 |
 | `face_display.cc/.h` | OLED 启动界面 / 待机日期时间电量 / 唤醒表情 |
 | `voice_tracked_car_board.cc` | 板卡主体、MCP 工具注册、2s 状态上报任务 |
 
 ## MCP 工具
 `self.car.move` / `stop` / `status` / `emotion` / `reaction` / `head_turn` / `arm_action` /
-`set_flash` / `face_mode` / `set_camera_url`；`self.camera.take_photo` 仅在
-`MAINBOARD_CLOUD_VISION_ENABLED=1` 时由小智自动注册（默认为关闭）。
+`set_flash` / `face_mode` / `set_camera_url`，以及小智自动注册的 `self.camera.take_photo`。
 
 其中 `arm_action` 直接驱动主控 `ArmServo`，不再经 HTTP 访问从机；从机也不再提供手臂滑块与舞蹈按钮。
 
 ## 与 ESP32-CAM 从机的分工
 从机只跑六个端点（`/`、`/stream`、`/capture`、`/led`、`/report`、`/status`）：
-- `/stream`：MJPEG 10fps / VGA / q18，手机与边缘盒子按需各拉一路，不经云端、不受 429 限制；
-  无人请求停帧并 `WiFi.setSleep(true)`。
-- `/capture`：保留的单帧接口，主控默认不调用；边缘盒子视觉问答直接复用 `/stream` 最新帧。
+- `/stream`：MJPEG 10fps / VGA / q18，手机与电脑本地视觉分析拉这一路，不经云端、不受 429 限制；
+  `fb_count=1` + `CAMERA_GRAB_WHEN_EMPTY`，无人请求停帧并 `WiFi.setSleep(true)`；与 `/capture` 互斥。
+- `/capture`：主控取单帧走小智云端视觉识别，6s 主动限流 + 429 退避防限流。
 - 主控每 2s 通过 `GET /report` 推送电量/充电/对话状态/底盘状态/双臂角度到从机网页；
   超过 8s 无推送时网页显示「主控离线」。
 
