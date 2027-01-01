@@ -10,8 +10,6 @@
 #include "assets/lang_config.h"
 #include "motor_controller.h"
 #include "network_camera.h"
-#include "face_display.h"
-#include "battery_monitor.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -27,7 +25,6 @@ private:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
     Display* display_ = nullptr;
-    FaceDisplay* face_display_ = nullptr;   // 待机日期星期时间电量 + 全屏大脸表情
     Button boot_button_;
     Button touch_button_;
     Button volume_up_button_;
@@ -80,9 +77,8 @@ private:
         }
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, false));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
-        face_display_ = new FaceDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                        DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        display_ = face_display_;
+        display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                   DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
     }
 
     void InitializeButtons() {
@@ -96,10 +92,6 @@ private:
         });
         touch_button_.OnPressDown([this]() { Application::GetInstance().StartListening(); });
         touch_button_.OnPressUp([this]() { Application::GetInstance().StopListening(); });
-        // 长按触摸键（2 秒）：切换"大脸表情 / 文字"显示模式，掉电保存
-        touch_button_.OnLongPress([this]() {
-            if (face_display_ != nullptr) face_display_->ToggleFaceMode();
-        });
         volume_up_button_.OnClick([this]() {
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
@@ -140,6 +132,8 @@ private:
         } else {
             L = 0;  R = 0;
         }
+        ESP_LOGW(TAG, "BasicMove: direction=%s speed=%d duration=%u -> L=%d R=%d",
+                 direction.c_str(), speed, (unsigned)duration, L, R);
         MotorController::GetInstance().Move(L, R, duration);
     }
 
@@ -240,27 +234,7 @@ private:
                 return std::string("camera url set: ") + url;
             });
 
-        // ---- 屏幕显示模式：大脸表情 / 文字 ----
-        mcp.AddTool(
-            "self.car.face_mode",
-            "切换机器人屏幕的显示模式。face(默认): 待机显示日期+中文星期、时间+电量百分比，"
-            "唤醒/对话时显示占满屏幕的大眼睛+嘴表情（右上角电量百分比，随聆听/说话/眨眼变化）；"
-            "text: 始终显示文字状态和对话字幕。用户说'切换表情/显示表情/变回文字/显示字幕'时调用。"
-            "也可以长按触摸键 2 秒切换。设置掉电保存。",
-            PropertyList({ Property("mode", kPropertyTypeString), }),
-            [this](const PropertyList& p) -> ReturnValue {
-                std::string mode = p["mode"].value<std::string>();
-                if (face_display_ == nullptr) return std::string("face display unavailable");
-                if (mode == "face") { face_display_->SetFaceMode(true); return std::string("face mode on"); }
-                if (mode == "text") { face_display_->SetFaceMode(false); return std::string("text mode on"); }
-                if (mode == "toggle") {
-                    face_display_->ToggleFaceMode();
-                    return std::string(face_display_->IsFaceMode() ? "face mode on" : "text mode on");
-                }
-                return std::string("mode must be face/text/toggle");
-            });
-
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/face_mode)；屏幕=待机日期星期时间电量/唤醒大脸");
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url)");
     }
 
 public:
@@ -273,7 +247,6 @@ public:
         InitializeDisplay();
         InitializeButtons();
         MotorController::GetInstance().Initialize();
-        BatteryMonitor::GetInstance().Initialize();
 
         // 网络摄像头：URL 存在 NVS，默认取 config.h 的宏；可通过语音工具运行时改，免重编译
         {

@@ -63,8 +63,6 @@ public:
     void SetStateReaction(bool enabled) { reaction_enabled_ = enabled; }
     bool IsStateReactionEnabled() const { return reaction_enabled_; }
 
-    bool IsActive() const { return moving_; }  // 电量采样冻结判定
-
     // 状态描述（供 self.car.status 工具返回）
     const char* Status() const;
 
