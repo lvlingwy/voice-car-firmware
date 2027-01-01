@@ -116,19 +116,21 @@ void MotorController::Move(int left_duty, int right_duty, uint32_t duration_ms) 
 }
 
 void MotorController::PlayTask(void* arg) {
+    // 静态任务函数：必须通过单例拿回实例再访问成员（与 StateTask 同款写法）
+    auto& self = GetInstance();
     MotionScript script;
     while (true) {
-        if (xQueueReceive(script_queue_, &script, portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(self.script_queue_, &script, portMAX_DELAY) == pdTRUE) {
             for (int i = 0; i < script.count; ++i) {
-                if (cancel_current_) break;   // 被 Stop() 中止
+                if (self.cancel_current_) break;   // 被 Stop() 中止
                 const auto& step = script.steps[i];
-                SetWheels(step.left, step.right);
+                self.SetWheels(step.left, step.right);
                 if (step.duration_ms > 0) {
                     vTaskDelay(pdMS_TO_TICKS(step.duration_ms));
                 }
             }
-            if (!cancel_current_) {
-                StopHardware();   // 脚本自然播完，只断 H 桥，不清队列
+            if (!self.cancel_current_) {
+                self.StopHardware();   // 脚本自然播完，只断 H 桥，不清队列
             }
         }
     }
