@@ -77,6 +77,29 @@
 #define MOTOR_LEFT_TRIM_PCT    115
 
 // ============================================================================
+//  主控本地双臂 SG90 舵机（2026-12-31 从 ESP32-CAM 从机迁移）
+//  左臂信号 -> GPIO17，右臂信号 -> GPIO18；LEDC_TIMER_1 + CHANNEL_4/5，
+//  与电机（TIMER_0 / CH0~3）完全隔离，50Hz / 13bit（约 0.11°/级）。
+//  【电源要点】舵机电源接电机/舵机那一路 5V/4A（绝不从主控板 5V 脚取电），
+//  在舵机电源入口就近并 1000µF 电解 + 0.1µF 陶瓷储能去耦，与主控单点共地；
+//  信号线串 100~330Ω 并远离电机线，抑制 SG90 启动/堵转瞬态拉塌主控电压。
+// ============================================================================
+#define ARM_SERVO_LEFT_GPIO     GPIO_NUM_17
+#define ARM_SERVO_RIGHT_GPIO    GPIO_NUM_18
+#define ARM_SERVO_TIMER         LEDC_TIMER_1
+#define ARM_SERVO_LEFT_CHANNEL  LEDC_CHANNEL_4
+#define ARM_SERVO_RIGHT_CHANNEL LEDC_CHANNEL_5
+#define ARM_SERVO_FREQ_HZ       50
+#define ARM_SERVO_RESOLUTION    LEDC_TIMER_13_BIT
+#define ARM_SERVO_MIN_US        500     // 0° 脉宽
+#define ARM_SERVO_MAX_US        2400    // 180° 脉宽
+#define ARM_SERVO_LIMIT_MIN     10      // 软件限幅，防机械顶死
+#define ARM_SERVO_LIMIT_MAX     170
+#define ARM_SERVO_STEP_MS       20      // 普通姿态：20ms/4° ≈ 200°/s
+#define ARM_SERVO_STEP_DEG      4
+#define ARM_ANIM_STEP_DEG       5       // 动画播放：20ms/5° ≈ 250°/s
+
+// ============================================================================
 //  网络摄像头（ESP32-CAM 从机，运行 CameraWebServer）
 // ============================================================================
 //  从机单独供电、连同一个家里 WiFi；在 CameraWebServer 网页里能看到它的 IP。

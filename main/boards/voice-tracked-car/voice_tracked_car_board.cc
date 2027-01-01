@@ -9,6 +9,7 @@
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 #include "motor_controller.h"
+#include "arm_servo.h"
 #include "network_camera.h"
 #include "face_display.h"
 #include "battery_monitor.h"
@@ -262,7 +263,31 @@ private:
                 return std::string("mode must be face/text/toggle");
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/face_mode)；屏幕=待机日期星期时间电量/唤醒大脸");
+        // ---- 主控本地双臂 SG90 舵机（GPIO17 左臂 / GPIO18 右臂）----
+        mcp.AddTool(
+            "self.car.arm_action",
+            "控制机器人双臂动作（主控板上的两个 SG90 舵机）。left/right 为「抬举角度」，范围 20~160："
+            "20=自然下垂（放下该手）、90=水平前平举、160=高举（举起该手）。"
+            "left 对应机器人的左手、right 对应机器人的右手（ArmServo 内部已做唯一一次镜像，直接填即可）。"
+            "只动一只手时只传对应参数，另一只传 -1 表示保持原姿态不变（不要把另一只设成 20）："
+            "用户说'举起左手'设 left=160,right=-1；'放下左手'设 left=20,right=-1；"
+            "'举起右手'设 right=160,left=-1；'放下右手'设 right=20,left=-1；"
+            "'举起两只手'设 left=160,right=160；'放下两只手'设 left=20,right=20。"
+            "执行后双臂会一直保持这个姿态不动，直到下一次手臂指令。",
+            PropertyList({
+                Property("left", kPropertyTypeInteger, -1, -1, 160),
+                Property("right", kPropertyTypeInteger, -1, -1, 160),
+            }),
+            [](const PropertyList& p) -> ReturnValue {
+                // ArmServo::SetDuty 内部已做唯一一次左臂镜像（180-a），这里直接传抬举角
+                int left = p["left"].value<int>();
+                int right = p["right"].value<int>();
+                ESP_LOGI(TAG, "ArmAction: left=%d right=%d", left, right);
+                ArmServo::GetInstance().SetPose(left, right);
+                return std::string("arms moved and held");
+            });
+
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/face_mode/arm_action)；屏幕=待机日期星期时间电量/唤醒大脸，双臂=主控 GPIO17/18");
     }
 
 public:
@@ -275,6 +300,7 @@ public:
         InitializeDisplay();
         InitializeButtons();
         MotorController::GetInstance().Initialize();
+        ArmServo::GetInstance().Initialize();
         BatteryMonitor::GetInstance().Initialize();
 
         // 网络摄像头：URL 存在 NVS，默认取 config.h 的宏；可通过语音工具运行时改，免重编译
