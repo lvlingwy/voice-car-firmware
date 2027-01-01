@@ -143,43 +143,45 @@ private:
     }
 };
 
-// 说话时以平举 90° 为中心、左右反相小幅交替摆动（72~108°），幅度随音量包络。
-// 唤醒序列与手动 arm_action 保护期内不覆盖；电机正在动作时避让，避免并发起流。
+// 说话时以 60° 为中心、双臂交替小幅上下摆动（40~80°，不超过平举 90°），幅度随音量包络。
+// 唤醒序列与手动 arm_action 保护期内不覆盖；说话一结束立即双臂下垂 20/20，不保持举姿。
+// 电机并发由 SubmitAction/ActionArbiter 的 300ms 跨域错峰保证，无需在任务内额外阻塞。
 static void SpeechArmTask(void* arg) {
     (void)arg;
     float ema = 0.0f;
     int last_left = -1, last_right = -1;
+    bool was_speaking = false;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(300));
         int64_t now_us = esp_timer_get_time();
-        if (now_us < g_auto_until_us.load() ||
-            now_us < g_manual_hold_until_us.load() ||
-            !MotorController::GetInstance().IsStateReactionEnabled() ||
-            MotorController::GetInstance().IsActive()) {
-            g_speech_level.exchange(0);
-            ema = 0.0f;
-            last_left = last_right = -1;
-            continue;
-        }
         DeviceState st = Application::GetInstance().GetDeviceState();
-        if (st != kDeviceStateSpeaking) {
+        bool locked = (now_us < g_auto_until_us.load()) ||
+                      (now_us < g_manual_hold_until_us.load()) ||
+                      !MotorController::GetInstance().IsStateReactionEnabled();
+        if (st == kDeviceStateSpeaking && !locked) {
+            int raw = g_speech_level.exchange(0);
+            ema = ema * 0.45f + (float)raw * 0.55f;
+            int delta = (int)((ema - 120.0f) * 18.0f / 700.0f);
+            if (delta < 6)  delta = 6;    // 中心 60°，轻声也保留可见小幅交替
+            if (delta > 20) delta = 20;   // 最大 40~80°，绝不超过平举 90°
+            bool flip = ((xTaskGetTickCount() / pdMS_TO_TICKS(800)) & 1) != 0;
+            int left  = flip ? (60 - delta) : (60 + delta);
+            int right = flip ? (60 + delta) : (60 - delta);
+            if (abs(left - last_left) >= 5 || abs(right - last_right) >= 5) {
+                SubmitAction(ACT_ARM, left, right, 0);
+                last_left = left;
+                last_right = right;
+            }
+            was_speaking = true;
+        } else {
             g_speech_level.exchange(0);
             ema = 0.0f;
             last_left = last_right = -1;
-            continue;
-        }
-        int raw = g_speech_level.exchange(0);
-        ema = ema * 0.45f + (float)raw * 0.55f;
-        int delta = (int)((ema - 120.0f) * 22.0f / 700.0f);
-        if (delta < 6)  delta = 6;    // 轻声也保留可见的小幅交替
-        if (delta > 18) delta = 18;   // 最大 72~108°，行程短、噪音低
-        bool flip = ((xTaskGetTickCount() / pdMS_TO_TICKS(800)) & 1) != 0;
-        int left  = flip ? (90 - delta) : (90 + delta);
-        int right = flip ? (90 + delta) : (90 - delta);
-        if (abs(left - last_left) >= 5 || abs(right - last_right) >= 5) {
-            SubmitAction(ACT_ARM, left, right, 0);
-            last_left = left;
-            last_right = right;
+            if (was_speaking && !locked) {
+                // 说完话立即下垂，不一直举着
+                SubmitAction(ACT_ARM, 20, 20, 0);
+                was_speaking = false;
+            }
         }
     }
 }
@@ -187,8 +189,7 @@ static void SpeechArmTask(void* arg) {
 // 唤醒/对话状态联动：从 idle 进入 listening/connecting 时播放欢迎序列
 //   t+0ms    双臂平举 90,90
 //   t+320ms  向前一小步 50% / 450ms
-//   t+920ms  退回原位 -50% / 450ms
-//   t+1520ms 双臂放下 20,20
+//   t+920ms  退回原位 -50% / 450ms，同时下发双臂下垂（错峰后约 t+1220ms 执行，即退回途中放下）
 static void OnStateAnimation(DeviceState state) {
     int64_t now_us = esp_timer_get_time();
     bool from_idle = (g_last_arm_state == kDeviceStateIdle);
@@ -199,13 +200,13 @@ static void OnStateAnimation(DeviceState state) {
         case kDeviceStateListening:
             if (from_idle && (now_us - g_last_wakeup_us.load()) > 3000000LL) {
                 g_last_wakeup_us.store(now_us);
-                g_auto_until_us.store(now_us + 1800000LL);
+                g_auto_until_us.store(now_us + 2500000LL);
                 uint32_t seq = ++g_action_seq;
                 SubmitAction(ACT_ARM,   90,   90, 0,        0, seq);
                 SubmitAction(ACT_MOTOR, 500, 500, 450, 320000, seq);
                 SubmitAction(ACT_MOTOR, -500, -500, 450, 920000, seq);
-                SubmitAction(ACT_ARM,   20,   20, 0, 1520000, seq);
-                ESP_LOGI(TAG, "WakeupSeq: 平举双手 -> 前进一小步 -> 退回 -> 放下双手(错峰300ms)");
+                SubmitAction(ACT_ARM,   20,   20, 0, 920000, seq);
+                ESP_LOGI(TAG, "WakeupSeq: 平举双手 -> 前进一小步 -> 退回途中放下双手(错峰300ms)");
             }
             break;
         case kDeviceStateIdle:
