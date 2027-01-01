@@ -35,9 +35,40 @@ void NetworkCamera::SetExplainUrl(const std::string& url, const std::string& tok
     explain_token_ = token;
 }
 
+bool NetworkCamera::IsCircuitOpen() const {
+    if (circuit_until_us_ <= 0) {
+        return false;
+    }
+    int64_t now_us = esp_timer_get_time();
+    if (now_us < circuit_until_us_) {
+        ESP_LOGW(TAG, "Circuit breaker active, %d s left",
+                 (int)((circuit_until_us_ - now_us + 999999LL) / 1000000LL));
+        return true;
+    }
+    // 冷却结束，半开放行一次探测
+    return false;
+}
+
+void NetworkCamera::RecordFailure() {
+    consecutive_failures_++;
+    if (consecutive_failures_ >= MAX_CONSECUTIVE_FAILURES) {
+        circuit_until_us_ = esp_timer_get_time() + CIRCUIT_COOLDOWN_US;
+        ESP_LOGW(TAG, "Consecutive failures=%d, circuit breaker 30s",
+                 consecutive_failures_);
+    }
+}
+
+void NetworkCamera::RecordSuccess() {
+    consecutive_failures_ = 0;
+    circuit_until_us_ = 0;
+}
+
 bool NetworkCamera::Capture() {
     if (capture_url_.empty()) {
         ESP_LOGE(TAG, "Capture URL is empty");
+        return false;
+    }
+    if (IsCircuitOpen()) {
         return false;
     }
     auto network = Board::GetInstance().GetNetwork();
@@ -48,14 +79,16 @@ bool NetworkCamera::Capture() {
 
     int64_t start = esp_timer_get_time();
     {
-        // 从机 WebServer 单线程，取图时不能有 /led、/report 并发，否则相互阻塞或错包
-        CameraBusLock bus_lock(6000);
+        // 取图路径严格限时限锁：从机被手机/边缘盒子占流或离线时快速失败，
+        // 绝不拖住音频与唤醒线程
+        CameraBusLock bus_lock(3000);
         if (!bus_lock.Acquired()) {
             ESP_LOGE(TAG, "Camera bus busy, skip capture");
+            RecordFailure();
             return false;
         }
-        auto http = network->CreateHttp(5);
-        http->SetTimeout(5000);   // 与 CameraBusLock(6000) 对齐：锁内 HTTP 最多 5s，绝不长时间占锁
+        auto http = network->CreateHttp(2);
+        http->SetTimeout(2500);   // 锁内 HTTP 最多 2.5s
         if (!auth_header_.empty()) {
             http->SetHeader("Authorization", auth_header_);
         }
@@ -63,12 +96,14 @@ bool NetworkCamera::Capture() {
         if (!opened) {
             ESP_LOGE(TAG, "GET capture failed: %s", opened.error().ToString().c_str());
             http->Close();
+            RecordFailure();
             return false;
         }
         auto status = http->GetStatusCode();
         if (!status || *status != 200) {
             ESP_LOGE(TAG, "Capture HTTP status error: %d", status ? *status : -1);
             http->Close();
+            RecordFailure();
             return false;
         }
 
@@ -76,10 +111,12 @@ bool NetworkCamera::Capture() {
         http->Close();
         if (body.empty()) {
             ESP_LOGE(TAG, "Capture returned empty body");
+            RecordFailure();
             return false;
         }
         jpeg_.assign(body.begin(), body.end());
     }
+    RecordSuccess();
     ESP_LOGI(TAG, "Captured %u bytes in %ld ms from %s",
              (unsigned)jpeg_.size(), (long)((esp_timer_get_time() - start) / 1000),
              capture_url_.c_str());
@@ -104,6 +141,13 @@ void NetworkCamera::SetRotation(int degrees) {
 bool NetworkCamera::RotateFrameIfNeeded() {
     if (rotation_ == 0 || jpeg_.empty()) {
         return true;  // 不需要旋转，视为成功
+    }
+    // 解码 RGB565 + 旋转缓冲 + 重编码峰值需 >1.2MB 堆；空间不足直接跳过旋转上传原帧，
+    // 避免图像路径成为 OOM 重启的诱因
+    size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    if (free_heap < 1200 * 1024) {
+        ESP_LOGW(TAG, "Skip rotation: low free heap %u bytes", (unsigned)free_heap);
+        return false;
     }
 
     uint8_t* rgb = nullptr;
@@ -198,6 +242,9 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
     if (jpeg_.empty()) {
         return std::unexpected("No frame captured (call Capture first)");
     }
+    if (IsCircuitOpen()) {
+        return std::unexpected("摄像头暂时不可用，稍后再试");
+    }
     // 云端视觉接口 429 限流冷却期：不再发请求，直接告诉模型还要等多久，
     // 避免模型失败后立刻重试（会继续累加计数、把限流越拖越长）。
     int64_t now_us = esp_timer_get_time();
@@ -223,6 +270,7 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
         return std::unexpected("Network not ready");
     }
     auto http = network->CreateHttp(3);
+    http->SetTimeout(6000);   // 上传/等待云端不超过 6s，绝不长时间阻塞 MCP 任务
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
     if (!token.empty()) {
@@ -234,6 +282,7 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
     if (auto opened = http->Open("POST", url); !opened) {
         ESP_LOGE(TAG, "Failed to open explain URL: %s", opened.error().ToString().c_str());
         http->Close();
+        RecordFailure();
         return std::unexpected("Failed to upload photo");
     }
 
@@ -256,6 +305,7 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
     if (!uploaded) {
         ESP_LOGE(TAG, "Failed to upload photo body");
         http->Close();
+        RecordFailure();
         return std::unexpected("Failed to upload photo body");
     }
     ESP_LOGI(TAG, "Explain upload done: jpeg=%u bytes", (unsigned)jpeg_.size());
@@ -282,10 +332,12 @@ std::expected<std::string, std::string> NetworkCamera::Explain(const std::string
         }
         ESP_LOGE(TAG, "Explain upload status: %d", code);
         http->Close();
+        RecordFailure();
         return std::unexpected("Failed to upload photo (HTTP " + std::to_string(code) + ")");
     }
     std::string result = http->ReadAll();
     http->Close();
+    RecordSuccess();
     // 主动限流：成功上传后也设 6 秒最小间隔，防止连续唤醒/连续提问把云端额度打满触发 429；
     // 若云端仍返回 429，上面的分支会按 Retry-After 覆盖为更长的冷却（5~600s）。
     rate_limit_until_us_ = esp_timer_get_time() + 6000000LL;

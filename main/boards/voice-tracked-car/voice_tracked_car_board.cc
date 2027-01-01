@@ -578,7 +578,12 @@ public:
         {
             Settings settings("voice_car", false);
             std::string url = settings.GetString("camera_url", NETWORK_CAMERA_URL);
+#if MAINBOARD_CLOUD_VISION_ENABLED
             int rotation = settings.GetInt("camera_rotation", CAMERA_ROTATION_DEFAULT);
+#else
+            // 关闭主控云端视觉时忽略 NVS 里遗留的 90°，绝不在主控做 JPEG 解码/旋转/重编码
+            int rotation = 0;
+#endif
             network_camera_ = new NetworkCamera(url);
             network_camera_->SetRotation(rotation);
             camera_actions_ = new CameraActions(url);  // 本地双臂 + 从机补光灯/状态代理
@@ -589,8 +594,9 @@ public:
                 speech_arm_started = true;
                 xTaskCreate(SpeechArmTask, "speech_arm", 4096, nullptr, 2, nullptr);
             }
-            ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 从机=%s（双臂本地驱动）",
-                     url.c_str(), rotation, camera_actions_->HostUrl().c_str());
+            ESP_LOGI(TAG, "网络摄像头已配置: %s, 旋转=%d°, 从机=%s（双臂本地驱动, 主控云端视觉=%s）",
+                     url.c_str(), rotation, camera_actions_->HostUrl().c_str(),
+                     MAINBOARD_CLOUD_VISION_ENABLED ? "开启" : "关闭/眼睛移交边缘盒子");
         }
         InitializeTools();
 
@@ -625,9 +631,15 @@ public:
         return display_;
     }
 
-    // 返回网络摄像头对象 -> 小智会自动注册 self.camera.take_photo 工具
+    // 默认不向小智暴露 Camera：不注册 self.camera.take_photo、不声明视觉扩展，
+    // 彻底避免摄像头占流/HTTP 超时/JPEG 旋转重编码/云端 429 拖垮唤醒与稳定。
+    // 眼睛功能由边缘盒子（UDP :8889）承担；仅在显式开启宏时才恢复云端视觉。
     virtual Camera* GetCamera() override {
+#if MAINBOARD_CLOUD_VISION_ENABLED
         return network_camera_;
+#else
+        return nullptr;
+#endif
     }
 
     // 电池电量上报：框架据此自动绘制右上角图标、低电量弹窗与语音提示，
