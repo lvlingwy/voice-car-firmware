@@ -145,6 +145,12 @@
 //  设 1 可恢复主控云端视觉（NetworkCamera 已带短超时 + 连续失败熔断）。
 #define MAINBOARD_CLOUD_VISION_ENABLED  0
 
+//  边缘盒子视觉问答（眼睛移交盒子，主控只发文本问题、不碰图像）
+//  协议：主控 UDP -> 盒子 :8889 "Q,<id>,<question>"，盒子回 "A,<id>,<answer>"
+#define VISION_BOX_HOST             "192.168.10.111"
+#define VISION_BOX_UDP_PORT         8889
+#define VISION_BOX_ASK_TIMEOUT_MS   16000
+
 //  从机单独供电、连同一个家里 WiFi；固定 IP 由路由器绑定。
 //  主控仍保留从机主机地址，供 /led 补光灯、/report 状态上报使用。
 #define NETWORK_CAMERA_URL  "http://192.168.10.110/capture"

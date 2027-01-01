@@ -26,6 +26,12 @@
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_system.h>
+#include <esp_timer.h>
+#include <lwip/sockets.h>
+#include <lwip/inet.h>
+
+#include <cstdint>
+#include <cstring>
 
 #define TAG "VoiceTrackedCar"
 
@@ -185,6 +191,77 @@ static const char* DeviceStateCode(DeviceState st) {
         default:                          return "other";
     }
 }
+// 向边缘盒子请求视觉描述：主控不取图、不解码 JPEG，只发文本问题收文本回答。
+// 盒子未配视觉 API 或暂时不可达时优雅降级，绝不影响唤醒与对话主链路。
+static std::string VisionBoxAsk(const std::string& question) {
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) {
+        return "视觉服务暂时连不上";
+    }
+
+    struct sockaddr_in dest;
+    memset(&dest, 0, sizeof(dest));
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons(VISION_BOX_UDP_PORT);
+    dest.sin_addr.s_addr = inet_addr(VISION_BOX_HOST);
+
+    static std::atomic<uint32_t> qid{1};
+    uint32_t id = qid.fetch_add(1);
+    char qid_str[16];
+    snprintf(qid_str, sizeof(qid_str), "%u", id);
+
+    // 清洗问题文本，防止逗号/换行破坏 "Q,<id>,<question>" 格式
+    std::string q;
+    q.reserve(question.size());
+    for (char c : question) {
+        q += (c == ',' || c == '\r' || c == '\n') ? ' ' : c;
+    }
+    if (q.size() > 400) q.resize(400);
+    if (q.empty()) q = "描述一下当前画面";
+
+    std::string packet = std::string("Q,") + qid_str + "," + q;
+    if (sendto(sock, packet.data(), packet.size(), 0,
+               reinterpret_cast<struct sockaddr*>(&dest), sizeof(dest)) < 0) {
+        lwip_close(sock);
+        return "视觉服务发送失败";
+    }
+
+    std::string answer;
+    std::string prefix = std::string("A,") + qid_str + ",";
+    int64_t deadline = esp_timer_get_time() + (int64_t)VISION_BOX_ASK_TIMEOUT_MS * 1000;
+    char* buf = static_cast<char*>(malloc(1500));
+    if (buf != nullptr) {
+        while (esp_timer_get_time() < deadline) {
+            int64_t remain_us = deadline - esp_timer_get_time();
+            int wait_ms = static_cast<int>(remain_us / 1000);
+            if (wait_ms > 200) wait_ms = 200;
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sock, &rfds);
+            struct timeval tv;
+            tv.tv_sec = wait_ms / 1000;
+            tv.tv_usec = (wait_ms % 1000) * 1000;
+            int r = select(sock + 1, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            int n = recv(sock, buf, 1499, 0);
+            if (n <= 0) continue;
+            buf[n] = '\0';
+            std::string line(buf, n);
+            if (line.compare(0, prefix.size(), prefix) == 0) {
+                answer = line.substr(prefix.size());
+                break;
+            }
+        }
+        free(buf);
+    }
+    lwip_close(sock);
+    if (answer.empty()) {
+        return "我这边暂时没看清，稍等一下再问我吧";
+    }
+    ESP_LOGI(TAG, "边缘盒子视觉回答: %s", answer.c_str());
+    return answer;
+}
+
 static void StateReportTask(void* arg) {
     (void)arg;
     while (true) {
@@ -378,6 +455,20 @@ private:
                 auto& mc = MotorController::GetInstance();
                 return std::string("{\"moving\":\"") + mc.Status()
                      + "\",\"state_reaction\":\"" + (mc.IsStateReactionEnabled() ? "on" : "off") + "\"}";
+            });
+
+        // ---- 边缘盒子视觉问答（眼睛在盒子，主控只传问题与回答文本）----
+        mcp.AddTool(
+            "self.car.vision_ask",
+            "向边缘盒子请求实时画面识别，返回对当前画面的简短中文描述。"
+            "当用户问「你能看见什么/看见我了吗/我手里拿的是什么/描述一下画面/"
+            "前面有谁/现在是什么场景/我长什么样」等任何需要看摄像头画面才能回答的问题时，"
+            "必须调用本工具，并把返回的回答自然地说给用户；不要凭空猜测画面内容。",
+            PropertyList({
+                Property("question", kPropertyTypeString),
+            }),
+            [](const PropertyList& p) -> ReturnValue {
+                return VisionBoxAsk(p["question"].value<std::string>());
             });
 
         // ---- 拟人联动开关（对话时自动做小动作）----
