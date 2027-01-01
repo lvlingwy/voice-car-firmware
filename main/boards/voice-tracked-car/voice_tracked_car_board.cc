@@ -27,11 +27,14 @@
 #include <esp_lcd_panel_vendor.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_netif.h>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
 
+#include <cstdarg>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #define TAG "VoiceTrackedCar"
 
@@ -191,6 +194,70 @@ static const char* DeviceStateCode(DeviceState st) {
         default:                          return "other";
     }
 }
+// ============ 远端日志黑匣子（主控日志实时落盘边缘盒子）============
+// 通过 esp_log_set_vprintf 挂钩全部 ESP_LOGx：本地串口照常输出，同时非阻塞 UDP
+// 发 "L,<日志行>" 到边缘盒子 :8889，盒子写入 /opt/vision-box/logs/master.log。
+// 这样即使 USB 串口未连接，死机/重启前的最后日志也已保存在盒子里，可事后调取分析。
+// 设计约束：绝不阻塞主链路；未拿到 WiFi IP 时跳过；防重入；发送失败静默忽略。
+static int            g_remote_log_fd = -1;
+static bool           g_remote_log_in_hook = false;
+static vprintf_like_t g_orig_log_vprintf = nullptr;
+static std::string    g_boot_reset_reason = "UNKNOWN";
+
+static int RemoteLogVprintf(const char* fmt, va_list args) {
+    int ret = (g_orig_log_vprintf != nullptr)
+                  ? g_orig_log_vprintf(fmt, args)
+                  : vprintf(fmt, args);
+    int fd = g_remote_log_fd;
+    if (fd < 0 || g_remote_log_in_hook) {
+        return ret;
+    }
+    g_remote_log_in_hook = true;
+    char line[600];
+    va_list args2;
+    va_copy(args2, args);
+    int n = vsnprintf(line, sizeof(line), fmt, args2);
+    va_end(args2);
+    if (n > 0) {
+        if (n >= static_cast<int>(sizeof(line))) n = static_cast<int>(sizeof(line)) - 1;
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+            line[--n] = '\0';
+        }
+        char pkt[620];
+        int plen = snprintf(pkt, sizeof(pkt), "L,%s", line);
+        if (plen > 0 && plen < static_cast<int>(sizeof(pkt))) {
+            send(fd, pkt, plen, MSG_DONTWAIT);
+        }
+    }
+    g_remote_log_in_hook = false;
+    return ret;
+}
+
+static void RemoteLogEnsureReady() {
+    if (g_remote_log_fd >= 0) return;
+    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip_info;
+    if (netif == nullptr ||
+        esp_netif_get_ip_info(netif, &ip_info) != ESP_OK ||
+        ip_info.ip.addr == 0) {
+        return;
+    }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    struct sockaddr_in dest;
+    memset(&dest, 0, sizeof(dest));
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons(VISION_BOX_UDP_PORT);
+    dest.sin_addr.s_addr = inet_addr(VISION_BOX_HOST);
+    if (connect(fd, reinterpret_cast<struct sockaddr*>(&dest), sizeof(dest)) != 0) {
+        lwip_close(fd);
+        return;
+    }
+    g_remote_log_fd = fd;
+    ESP_LOGI(TAG, "远端日志黑匣子已启动: %s:%d", VISION_BOX_HOST, VISION_BOX_UDP_PORT);
+    ESP_LOGW(TAG, "开机复位原因(补报): %s", g_boot_reset_reason.c_str());
+}
+
 // 向边缘盒子请求视觉描述：主控不取图、不解码 JPEG，只发文本问题收文本回答。
 // 盒子未配视觉 API 或暂时不可达时优雅降级，绝不影响唤醒与对话主链路。
 static std::string VisionBoxAsk(const std::string& question) {
@@ -264,8 +331,17 @@ static std::string VisionBoxAsk(const std::string& question) {
 
 static void StateReportTask(void* arg) {
     (void)arg;
+    uint32_t tick = 0;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(2000));
+        RemoteLogEnsureReady();
+        // 每 6 秒一条心跳：用于判断死机前最后时刻软件是否仍在运行
+        if ((++tick % 3 == 0) && g_remote_log_fd >= 0) {
+            ESP_LOGI(TAG, "HEARTBEAT state=%s free_sram=%u bat=%.2fV",
+                     DeviceStateCode(Application::GetInstance().GetDeviceState()),
+                     static_cast<unsigned int>(esp_get_free_heap_size()),
+                     BatteryMonitor::GetInstance().GetVoltage());
+        }
         if (g_state_anim_actions == nullptr || Board::GetInstance().GetNetwork() == nullptr) {
             continue;
         }
@@ -644,6 +720,12 @@ public:
           touch_button_(TOUCH_BUTTON_GPIO),
           volume_up_button_(VOLUME_UP_BUTTON_GPIO),
           volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
+        // 全局挂钩日志：本地串口原样输出，WiFi 就绪后同步发往边缘盒子留档
+        static bool remote_log_hook_installed = false;
+        if (!remote_log_hook_installed) {
+            remote_log_hook_installed = true;
+            g_orig_log_vprintf = esp_log_set_vprintf(RemoteLogVprintf);
+        }
         // 开机打印上次复位原因：Brownout=电池/供电被拉塌；Panic/WDT=软件异常，接串口一眼区分
         const char* reset_str = "UNKNOWN";
         switch (esp_reset_reason()) {
@@ -657,6 +739,7 @@ public:
             case ESP_RST_BROWNOUT: reset_str = "BROWNOUT(欠压复位)"; break;
             default: break;
         }
+        g_boot_reset_reason = reset_str;
         ESP_LOGW(TAG, "上次复位原因: %s", reset_str);
 
         InitializeDisplayI2c();
