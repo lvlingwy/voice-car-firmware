@@ -87,4 +87,27 @@
 // 如果无法改板子 IP，也可在路由器里给摄像头板绑定固定 IP（DHCP 静态分配），
 // 避免重启后 IP 变化导致取图失败。
 
+// ============================================================================
+//  电池电量监测（2S 18650 串联，8.4V 满电）
+// ============================================================================
+//  采样点：总开关 K1 之后、两路 5V/4A 降压之前的 8.4V 母线（绝不能接降压后 5V）
+//  分压：R1=10k 上拉到 8.4V，R2=4.7k 下拉到 GND（与 100k/47k 分压比相同，固件宏无需改）
+//  滤波：ADC 节点并 10µF + 0.1µF 到 GND（RC 低通，抑制电机/舵机启动瞬态）；走线远离电机电源线
+//  主控脚：GPIO2 = ADC1_CH1（开 WiFi 后 ADC2 不可用，必须用 ADC1）
+//  满电 8.40V → 2.69V，亏电 6.60V → 2.11V，分压静态电流约 0.57mA
+//  若万用表实测有偏差，调 BATTERY_ADC_CAL_FACTOR 校准（2026-12-26 实测：8.03V/ADC 2.58V 显示 62%，校准 1.026）
+#define BATTERY_ADC_UNIT        ADC_UNIT_1
+#define BATTERY_ADC_CHANNEL     ADC_CHANNEL_1       // GPIO2
+#define BATTERY_DIVIDER_UP      100000.0f
+#define BATTERY_DIVIDER_DOWN    47000.0f
+#define BATTERY_ADC_CAL_FACTOR  1.026f
+#define BATTERY_LOW_VOLTAGE_V   6.90f               // 约 12%，触发低电量弹窗 + 语音提醒
+#define BATTERY_LOW_RELEASE_V   7.10f               // 回差，防止临界点反复播报
+
+// 充电检测脚：接 2S Type-C 充电板的 USB-C 输入 5V（经 10k/10k 分压为 2.5V），
+// 与系统共地、内部下拉；插入充电器时为高电平，拔掉为低电平。
+// 未焊这根线时固件按电池电压上升趋势兜底判断，充满静置状态不显示充电图标。
+#define BATTERY_CHARGING_GPIO   GPIO_NUM_8
+
+
 #endif // _BOARD_CONFIG_H_
