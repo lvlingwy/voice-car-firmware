@@ -208,7 +208,7 @@ static std::string VisionBoxAsk(const std::string& question) {
     static std::atomic<uint32_t> qid{1};
     uint32_t id = qid.fetch_add(1);
     char qid_str[16];
-    snprintf(qid_str, sizeof(qid_str), "%u", id);
+    snprintf(qid_str, sizeof(qid_str), "%u", (unsigned int)id);
 
     // 清洗问题文本，防止逗号/换行破坏 "Q,<id>,<question>" 格式
     std::string q;
