@@ -27,7 +27,10 @@
 #include <esp_lcd_panel_vendor.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <esp_netif.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
 
@@ -194,22 +197,27 @@ static const char* DeviceStateCode(DeviceState st) {
         default:                          return "other";
     }
 }
-// ============ 远端日志黑匣子（主控日志实时落盘边缘盒子）============
-// 通过 esp_log_set_vprintf 挂钩全部 ESP_LOGx：本地串口照常输出，同时非阻塞 UDP
-// 发 "L,<日志行>" 到边缘盒子 :8889，盒子写入 /opt/vision-box/logs/master.log。
-// 这样即使 USB 串口未连接，死机/重启前的最后日志也已保存在盒子里，可事后调取分析。
-// 设计约束：绝不阻塞主链路；未拿到 WiFi IP 时跳过；防重入；发送失败静默忽略。
+// ============ 远端日志黑匣子（异步零阻塞）============
+// 重要：esp_log_set_vprintf 回调可能在任意上下文（临界区/中断/lwIP 内部持锁）被调，
+// 绝不能在其中调用 lwIP socket。否则会触发 INT_WDT / PANIC。
+// 现在回调只做本地串口输出 + 极短临界区拷贝进环形缓冲；由独立低优先级任务每 150ms
+// 批量 UDP 发 "L,<日志行>" 到边缘盒子 :8889，彻底消除日志钩子对中断/网络栈的影响。
+static const size_t   REMOTE_LOG_RING_SIZE = 8192;
+static char           g_log_ring[REMOTE_LOG_RING_SIZE];
+static volatile size_t g_log_head = 0;      // 生产者写入位置
+static volatile size_t g_log_tail = 0;      // 消费者读取位置
+static portMUX_TYPE   g_log_mux = portMUX_INITIALIZER_UNLOCKED;
 static int            g_remote_log_fd = -1;
 static bool           g_remote_log_in_hook = false;
 static vprintf_like_t g_orig_log_vprintf = nullptr;
 static std::string    g_boot_reset_reason = "UNKNOWN";
+static bool           g_boot_reason_reported = false;
 
 static int RemoteLogVprintf(const char* fmt, va_list args) {
     int ret = (g_orig_log_vprintf != nullptr)
                   ? g_orig_log_vprintf(fmt, args)
                   : vprintf(fmt, args);
-    int fd = g_remote_log_fd;
-    if (fd < 0 || g_remote_log_in_hook) {
+    if (g_remote_log_in_hook) {
         return ret;
     }
     g_remote_log_in_hook = true;
@@ -224,13 +232,44 @@ static int RemoteLogVprintf(const char* fmt, va_list args) {
             line[--n] = '\0';
         }
         char pkt[620];
-        int plen = snprintf(pkt, sizeof(pkt), "L,%s", line);
-        if (plen > 0 && plen < static_cast<int>(sizeof(pkt))) {
-            send(fd, pkt, plen, MSG_DONTWAIT);
+        int plen = snprintf(pkt, sizeof(pkt), "L,%s\n", line);
+        if (plen > 2 && plen < static_cast<int>(sizeof(pkt))) {
+            portENTER_CRITICAL(&g_log_mux);
+            size_t used = (g_log_head - g_log_tail) % REMOTE_LOG_RING_SIZE;
+            if (REMOTE_LOG_RING_SIZE - used >= static_cast<size_t>(plen)) {
+                for (int i = 0; i < plen; ++i) {
+                    g_log_ring[(g_log_head + i) % REMOTE_LOG_RING_SIZE] = pkt[i];
+                }
+                g_log_head = (g_log_head + static_cast<size_t>(plen)) % REMOTE_LOG_RING_SIZE;
+            }
+            portEXIT_CRITICAL(&g_log_mux);
         }
     }
     g_remote_log_in_hook = false;
     return ret;
+}
+
+static void RemoteLogFlushTask(void* arg) {
+    (void)arg;
+    char batch[1300];
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(150));
+        if (g_remote_log_fd < 0) continue;
+        for (int pkt = 0; pkt < 12; ++pkt) {
+            size_t len = 0;
+            portENTER_CRITICAL(&g_log_mux);
+            while (g_log_tail != g_log_head && len + 1 < sizeof(batch)) {
+                char ch = g_log_ring[g_log_tail];
+                g_log_tail = (g_log_tail + 1) % REMOTE_LOG_RING_SIZE;
+                batch[len++] = ch;
+                if (ch == '\n') break;
+            }
+            batch[len] = '\0';
+            portEXIT_CRITICAL(&g_log_mux);
+            if (len == 0) break;
+            send(g_remote_log_fd, batch, len, MSG_DONTWAIT);
+        }
+    }
 }
 
 static void RemoteLogEnsureReady() {
@@ -254,8 +293,13 @@ static void RemoteLogEnsureReady() {
         return;
     }
     g_remote_log_fd = fd;
-    ESP_LOGI(TAG, "远端日志黑匣子已启动: %s:%d", VISION_BOX_HOST, VISION_BOX_UDP_PORT);
-    ESP_LOGW(TAG, "开机复位原因(补报): %s", g_boot_reset_reason.c_str());
+    xTaskCreate(RemoteLogFlushTask, "remote_log", 3072, nullptr, 2, nullptr);
+    // 补报开机复位原因在独立任务上下文中发送，避免在日志回调里再发 UDP
+    if (!g_boot_reason_reported) {
+        g_boot_reason_reported = true;
+        ESP_LOGW(TAG, "开机复位原因(补报): %s", g_boot_reset_reason.c_str());
+    }
+    ESP_LOGI(TAG, "远端日志黑匣子已启动(异步): %s:%d", VISION_BOX_HOST, VISION_BOX_UDP_PORT);
 }
 
 // 向边缘盒子请求视觉描述：主控不取图、不解码 JPEG，只发文本问题收文本回答。
@@ -339,7 +383,7 @@ static void StateReportTask(void* arg) {
         if ((++tick % 3 == 0) && g_remote_log_fd >= 0) {
             ESP_LOGI(TAG, "HEARTBEAT state=%s free_sram=%u bat=%.2fV",
                      DeviceStateCode(Application::GetInstance().GetDeviceState()),
-                     static_cast<unsigned int>(esp_get_free_heap_size()),
+                     static_cast<unsigned int>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                      BatteryMonitor::GetInstance().GetVoltage());
         }
         if (g_state_anim_actions == nullptr || Board::GetInstance().GetNetwork() == nullptr) {
