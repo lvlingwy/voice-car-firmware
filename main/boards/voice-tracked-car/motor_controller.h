@@ -68,6 +68,11 @@ public:
     // 状态描述（供 self.car.status 工具返回）
     const char* Status() const;
 
+    // 对话状态边沿回调（注册后由板级统一编排双臂/唤醒序列，
+    // 电机侧不再播状态微动作，避免与舵机/语音动作同瞬间并发起流）
+    using StateAnimationCallback = void (*)(DeviceState state);
+    void SetStateAnimationCallback(StateAnimationCallback cb) { state_animation_callback_ = cb; }
+
 private:
     MotorController();
     ~MotorController();
@@ -86,6 +91,7 @@ private:
     volatile bool cancel_current_;        // Stop() 时中止当前脚本剩余步骤
     volatile bool reaction_enabled_;      // 拟人联动总开关
     TickType_t    external_action_until_; // 外部动作抑制截止 tick
+    StateAnimationCallback state_animation_callback_ = nullptr;
 };
 
 #endif // MOTOR_CONTROLLER_H

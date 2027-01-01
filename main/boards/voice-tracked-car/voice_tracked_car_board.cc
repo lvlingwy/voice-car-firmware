@@ -15,12 +15,207 @@
 #include "battery_monitor.h"
 #include "settings.h"
 
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_system.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 
 #define TAG "VoiceTrackedCar"
+
+// ============================================================================
+//  动作错峰调度器（避免电机与双臂舵机同瞬间起流触发 TG1WDT_SYS_RST）
+//  所有自发/语音下发的电机与手臂指令统一经此队列；
+//  跨域（电机 <-> 舵机）实际执行时刻至少错开 300ms，唤醒序列按时间轴串行播放。
+// ============================================================================
+static const int64_t kCrossStaggerUs = 300000;   // 跨域错峰 300ms
+static const int64_t kMotorMinGapUs  = 120000;   // 电机指令最小间隔 120ms
+static const int64_t kFarPastUs      = -1000000000000LL;
+
+enum ActionKind : uint8_t { ACT_ARM = 0, ACT_MOTOR = 1 };
+struct ActionItem {
+    int64_t  due_us;
+    uint32_t seq;          // 非 0 时用于作废被新指令打断的脚本序列
+    uint8_t  kind;
+    int      a, b;         // 手臂=抬举角(-1保持)，电机=左右占空比
+    uint32_t duration_ms;  // 仅电机使用
+};
+
+static QueueHandle_t g_action_queue = nullptr;
+static int64_t g_last_arm_due_us    = kFarPastUs;
+static int64_t g_last_motor_due_us  = kFarPastUs;
+static int64_t g_last_arm_exec_us   = kFarPastUs;
+static int64_t g_last_motor_exec_us = kFarPastUs;
+static std::atomic<uint32_t> g_action_seq{0};
+static std::atomic<int64_t>  g_auto_until_us{0};        // 唤醒序列保护期，SpeechArmTask 不覆盖
+static std::atomic<int64_t>  g_manual_hold_until_us{0}; // 手动 arm_action 保持期
+static std::atomic<int>      g_speech_level{0};         // 播放音量包络 0~1000
+static std::atomic<int64_t>  g_last_wakeup_us{kFarPastUs};
+static DeviceState           g_last_arm_state = kDeviceStateUnknown;
+
+static void SubmitAction(uint8_t kind, int a, int b, uint32_t duration_ms,
+                         int64_t extra_delay_us = 0, uint32_t seq = 0) {
+    if (g_action_queue == nullptr) return;
+    int64_t now = esp_timer_get_time();
+    int64_t due = now + extra_delay_us;
+    // 仅对即时指令做提交侧预留；带显式时间轴的脚本（唤醒序列）靠自身间隔与执行侧错峰
+    if (extra_delay_us == 0) {
+        if (kind == ACT_ARM) {
+            if (due - g_last_motor_due_us < kCrossStaggerUs)
+                due = g_last_motor_due_us + kCrossStaggerUs;
+            g_last_arm_due_us = due;
+        } else {
+            if (due - g_last_arm_due_us < kCrossStaggerUs)
+                due = g_last_arm_due_us + kCrossStaggerUs;
+            if (due - g_last_motor_due_us < kMotorMinGapUs)
+                due = g_last_motor_due_us + kMotorMinGapUs;
+            g_last_motor_due_us = due;
+        }
+    }
+    ActionItem item{due, seq, kind, a, b, duration_ms};
+    if (xQueueSend(g_action_queue, &item, 0) != pdTRUE) {
+        ActionItem dropped;
+        if (xQueueReceive(g_action_queue, &dropped, 0) == pdTRUE) {
+            xQueueSend(g_action_queue, &item, 0);
+        }
+    }
+}
+
+static void ActionArbiterTask(void* arg) {
+    (void)arg;
+    ActionItem item;
+    while (xQueueReceive(g_action_queue, &item, portMAX_DELAY) == pdTRUE) {
+        int64_t wait_until = item.due_us;
+        // 执行侧兜底：无论提交顺序如何，电机与舵机实际起流必须错开 300ms
+        int64_t other_exec = (item.kind == ACT_ARM) ? g_last_motor_exec_us : g_last_arm_exec_us;
+        if (wait_until - other_exec < kCrossStaggerUs)
+            wait_until = other_exec + kCrossStaggerUs;
+        int64_t now = esp_timer_get_time();
+        if (wait_until > now) {
+            uint32_t ms = (uint32_t)((wait_until - now + 999) / 1000);
+            TickType_t ticks = pdMS_TO_TICKS(ms);
+            vTaskDelay(ticks > 0 ? ticks : 1);
+        }
+        if (item.seq != 0 && item.seq != g_action_seq.load()) continue;
+        int64_t start_us = esp_timer_get_time();
+        if (item.kind == ACT_ARM) {
+            g_last_arm_exec_us = start_us;
+            ESP_LOGI(TAG, "StaggerArm: left=%d right=%d wait=%ldms",
+                     item.a, item.b, (long)((start_us - now) / 1000));
+            ArmServo::GetInstance().SetPose(item.a, item.b);
+        } else {
+            g_last_motor_exec_us = start_us;
+            ESP_LOGW(TAG, "StaggerMotor: L=%d R=%d dur=%ums wait=%ldms",
+                     item.a, item.b, (unsigned)item.duration_ms, (long)((start_us - now) / 1000));
+            MotorController::GetInstance().Move(item.a, item.b, item.duration_ms);
+        }
+    }
+}
+
+// 轻量音量采集：只算 RMS，不阻塞/不改动 PCM，音频线程额外开销 <1%
+class VoiceCarAudioCodec : public NoAudioCodecSimplex {
+public:
+    using NoAudioCodecSimplex::NoAudioCodecSimplex;
+    void OutputData(std::vector<int16_t>& data) override {
+        g_speech_level.store(CalcRms(data));
+        NoAudioCodecSimplex::OutputData(data);
+    }
+private:
+    static int CalcRms(const std::vector<int16_t>& data) {
+        int64_t sum = 0;
+        int n = 0;
+        for (size_t i = 0; i < data.size(); i += 4) {
+            int32_t v = data[i];
+            sum += (int64_t)v * v;
+            ++n;
+        }
+        int level = 0;
+        if (n > 0) {
+            double rms = std::sqrt((double)sum / n);
+            level = (int)(rms * 1000.0 / 6000.0);
+            if (level > 1000) level = 1000;
+        }
+        return level;
+    }
+};
+
+// 说话时以平举 90° 为中心、左右反相小幅交替摆动（72~108°），幅度随音量包络。
+// 唤醒序列与手动 arm_action 保护期内不覆盖；电机正在动作时避让，避免并发起流。
+static void SpeechArmTask(void* arg) {
+    (void)arg;
+    float ema = 0.0f;
+    int last_left = -1, last_right = -1;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(300));
+        int64_t now_us = esp_timer_get_time();
+        if (now_us < g_auto_until_us.load() ||
+            now_us < g_manual_hold_until_us.load() ||
+            !MotorController::GetInstance().IsStateReactionEnabled() ||
+            MotorController::GetInstance().IsActive()) {
+            g_speech_level.exchange(0);
+            ema = 0.0f;
+            last_left = last_right = -1;
+            continue;
+        }
+        DeviceState st = Application::GetInstance().GetDeviceState();
+        if (st != kDeviceStateSpeaking) {
+            g_speech_level.exchange(0);
+            ema = 0.0f;
+            last_left = last_right = -1;
+            continue;
+        }
+        int raw = g_speech_level.exchange(0);
+        ema = ema * 0.45f + (float)raw * 0.55f;
+        int delta = (int)((ema - 120.0f) * 22.0f / 700.0f);
+        if (delta < 6)  delta = 6;    // 轻声也保留可见的小幅交替
+        if (delta > 18) delta = 18;   // 最大 72~108°，行程短、噪音低
+        bool flip = ((xTaskGetTickCount() / pdMS_TO_TICKS(800)) & 1) != 0;
+        int left  = flip ? (90 - delta) : (90 + delta);
+        int right = flip ? (90 + delta) : (90 - delta);
+        if (abs(left - last_left) >= 5 || abs(right - last_right) >= 5) {
+            SubmitAction(ACT_ARM, left, right, 0);
+            last_left = left;
+            last_right = right;
+        }
+    }
+}
+
+// 唤醒/对话状态联动：从 idle 进入 listening/connecting 时播放欢迎序列
+//   t+0ms    双臂平举 90,90
+//   t+320ms  向前一小步 50% / 450ms
+//   t+920ms  退回原位 -50% / 450ms
+//   t+1520ms 双臂放下 20,20
+static void OnStateAnimation(DeviceState state) {
+    int64_t now_us = esp_timer_get_time();
+    bool from_idle = (g_last_arm_state == kDeviceStateIdle);
+    g_last_arm_state = state;
+    if (now_us < g_manual_hold_until_us.load()) return;
+    switch (state) {
+        case kDeviceStateConnecting:
+        case kDeviceStateListening:
+            if (from_idle && (now_us - g_last_wakeup_us.load()) > 3000000LL) {
+                g_last_wakeup_us.store(now_us);
+                g_auto_until_us.store(now_us + 1800000LL);
+                uint32_t seq = ++g_action_seq;
+                SubmitAction(ACT_ARM,   90,   90, 0,        0, seq);
+                SubmitAction(ACT_MOTOR, 500, 500, 450, 320000, seq);
+                SubmitAction(ACT_MOTOR, -500, -500, 450, 920000, seq);
+                SubmitAction(ACT_ARM,   20,   20, 0, 1520000, seq);
+                ESP_LOGI(TAG, "WakeupSeq: 平举双手 -> 前进一小步 -> 退回 -> 放下双手(错峰300ms)");
+            }
+            break;
+        case kDeviceStateIdle:
+            g_auto_until_us.store(0);
+            g_manual_hold_until_us.store(0);
+            SubmitAction(ACT_ARM, 20, 20, 0, 0, ++g_action_seq);
+            break;
+        default: break;
+    }
+}
 
 class VoiceTrackedCarBoard : public WifiBoard {
 private:
@@ -143,7 +338,7 @@ private:
         }
         ESP_LOGW(TAG, "BasicMove: direction=%s speed=%d duration=%u -> L=%d R=%d",
                  direction.c_str(), speed, (unsigned)duration, L, R);
-        MotorController::GetInstance().Move(L, R, duration);
+        SubmitAction(ACT_MOTOR, L, R, duration, 0, ++g_action_seq);
     }
 
     // 情绪动作：委托给电机控制器（内部非阻塞脚本播放）
@@ -180,6 +375,7 @@ private:
             "立即停止小车所有电机。用户说'停车/停下/停/别动了'时调用。",
             PropertyList(),
             [](const PropertyList& p) -> ReturnValue {
+                ++g_action_seq;   // 作废排队中尚未执行的错峰/欢迎序列
                 MotorController::GetInstance().Stop();
                 return true;
             });
@@ -197,7 +393,7 @@ private:
         // ---- 拟人联动开关（对话时自动做小动作）----
         mcp.AddTool(
             "self.car.reaction",
-            "开启或关闭小车的拟人联动动作（聆听时左右摆动、说话时前倾、思考时轻晃）。"
+            "开启或关闭小车的拟人联动动作（唤醒时平举双手并前后小步、说话时小幅交替摆臂、待机放下双臂）。"
             "enable=true 开启(默认)，false 关闭。用户说'开启拟人动作/别乱动/安静点/说话时动一动'时调用。",
             PropertyList({
                 Property("enable", kPropertyTypeBoolean),
@@ -283,11 +479,14 @@ private:
                 int left = p["left"].value<int>();
                 int right = p["right"].value<int>();
                 ESP_LOGI(TAG, "ArmAction: left=%d right=%d", left, right);
-                ArmServo::GetInstance().SetPose(left, right);
+                int64_t now_us = esp_timer_get_time();
+                g_manual_hold_until_us.store(now_us + 5000000LL);  // 手动姿态保护 5s，期间不被摆臂/唤醒覆盖
+                g_auto_until_us.store(0);
+                SubmitAction(ACT_ARM, left, right, 0, 0, ++g_action_seq);
                 return std::string("arms moved and held");
             });
 
-        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/face_mode/arm_action)；屏幕=待机日期星期时间电量/唤醒大脸，双臂=主控 GPIO17/18");
+        ESP_LOGI(TAG, "小车 MCP 工具已注册 (move/stop/status/reaction/emotion/set_camera_url/face_mode/arm_action)；屏幕=待机日期星期时间电量/唤醒大脸，双臂=主控 GPIO17/18，动作错峰300ms + 唤醒欢迎序列 + 说话摆臂");
     }
 
 public:
@@ -302,6 +501,14 @@ public:
         MotorController::GetInstance().Initialize();
         ArmServo::GetInstance().Initialize();
         BatteryMonitor::GetInstance().Initialize();
+
+        // 动作错峰队列 + 说话摆臂任务（优先级 2/1，均阻塞让出 CPU）
+        if (g_action_queue == nullptr) {
+            g_action_queue = xQueueCreate(16, sizeof(ActionItem));
+            xTaskCreate(ActionArbiterTask, "action_arbiter", 3072, nullptr, 2, nullptr);
+            xTaskCreate(SpeechArmTask, "speech_arm", 3072, nullptr, 1, nullptr);
+        }
+        MotorController::GetInstance().SetStateAnimationCallback(OnStateAnimation);
 
         // 网络摄像头：URL 存在 NVS，默认取 config.h 的宏；可通过语音工具运行时改，免重编译
         {
@@ -320,7 +527,7 @@ public:
 
     virtual AudioCodec* GetAudioCodec() override {
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
-        static NoAudioCodecSimplex audio_codec(
+        static VoiceCarAudioCodec audio_codec(
             AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
             AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);

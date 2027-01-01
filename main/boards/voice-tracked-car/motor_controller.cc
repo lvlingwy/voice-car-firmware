@@ -147,8 +147,14 @@ void MotorController::SuppressStateReaction(uint32_t ms) {
     external_action_until_ = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
 }
 
-// 对话状态 -> 微动作（幅度约 20% 占空比，桌面宠物只在原地小幅晃动，不会满地跑）
+// 对话状态 -> 联动编排
+// 注册了板级回调后，轮子不再播状态微动作：唤醒小步/说话摆臂由板级错峰队列统一时序，
+// 避免两个 SG90 与 N20 同瞬间起流导致中断看门狗复位 (TG1WDT_SYS_RST)。
 void MotorController::OnStateChanged(DeviceState state) {
+    if (state_animation_callback_ != nullptr) {
+        state_animation_callback_(state);
+        return;
+    }
     int d = MOTOR_MAX_DUTY / 5;
     MotionScript s; s.count = 0;
     auto add = [&](int L, int R, uint32_t ms){ if (s.count < 24) s.steps[s.count++] = {L, R, ms}; };
