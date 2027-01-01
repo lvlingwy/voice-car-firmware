@@ -76,8 +76,15 @@ static inline void DriveOne(ledc_channel_t fwd_ch, ledc_channel_t back_ch, int d
 }
 
 void MotorController::SetWheels(int left_duty, int right_duty) {
-    DriveOne(LEDC_CHANNEL_0, LEDC_CHANNEL_1, left_duty);   // 左轮
-    DriveOne(LEDC_CHANNEL_2, LEDC_CHANNEL_3, right_duty);  // 右轮
+    // 实机方向映射（2026-12-25 校正）：电机相对车身旋转 180° 安装，双轮同号占空比
+    // 的实际行进方向与语义相反，而差速左右转方向正确。统一做 (-right, -left) 映射：
+    //   forward(+,+) -> (-,-) 实际前进；backward(-,-) -> (+,+) 实际后退；
+    //   left(-,+) -> (-,+) 保持左转；right(+,-) -> (+,-) 保持右转。
+    int eff_left = -right_duty;
+    int eff_right = -left_duty;
+    int left_trimmed = eff_left * MOTOR_LEFT_TRIM_PCT / 100;
+    DriveOne(LEDC_CHANNEL_0, LEDC_CHANNEL_1, left_trimmed);  // 左轮（GPIO14/21）
+    DriveOne(LEDC_CHANNEL_2, LEDC_CHANNEL_3, eff_right);     // 右轮（GPIO12/13）
     moving_ = (left_duty != 0 || right_duty != 0);
 }
 

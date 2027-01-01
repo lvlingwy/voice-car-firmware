@@ -59,21 +59,22 @@
 #define DISPLAY_MIRROR_Y true
 
 // ============================================================================
-//  电机驱动 L9110S 双路 H 桥 —— 左轮 + 右轮 N20 减速电机（差速转向）
-//  每个电机两根控制线（IN+/IN-），交叉电平实现正反转；PWM 叠加在有效线上调速
-//  引脚对齐 qebabe-xiaoche：GPIO12/13/14/21，并避开 strapping/USB/PSRAM/音频脚
+//  电机驱动 TC1508A 双路 H 桥 —— 左轮 + 右轮 N20 减速电机（差速转向）
+//  实机线序（2026-12-24 校正）：GPIO14/21 = 左轮 INC/IND，GPIO12/13 = 右轮 INA/INB
 // ============================================================================
-#define MOTOR_LF_GPIO   GPIO_NUM_12   // 左电机 正向 (L9110S IA1)
-#define MOTOR_LB_GPIO   GPIO_NUM_13   // 左电机 反向 (L9110S IA2)
-#define MOTOR_RF_GPIO   GPIO_NUM_14   // 右电机 正向 (L9110S IB1)
-#define MOTOR_RB_GPIO   GPIO_NUM_21   // 右电机 反向 (L9110S IB2)
+#define MOTOR_LF_GPIO   GPIO_NUM_14   // 左电机 INC（实物左轮正）
+#define MOTOR_LB_GPIO   GPIO_NUM_21   // 左电机 IND（实物左轮反）
+#define MOTOR_RF_GPIO   GPIO_NUM_12   // 右电机 INA（实物右轮正）
+#define MOTOR_RB_GPIO   GPIO_NUM_13   // 右电机 INB（实物右轮反）
 
 // PWM 参数：5kHz（与 qebabe 一致，N20 调速平滑、啸叫小），10 位分辨率
 #define MOTOR_PWM_FREQ_HZ      5000
 #define MOTOR_PWM_RESOLUTION   LEDC_TIMER_10_BIT
 
-// 默认最大占空比（0~1023），两轮小车桌面场景保守起步，防止猛冲倾倒
-#define MOTOR_MAX_DUTY         700
+// 满占空比 1000/1023=97.8%，5V N20 供电下接近满速（2026-12-21 校正）
+#define MOTOR_MAX_DUTY         1000
+// 左轮机械略慢，驱动层按此比例补偿
+#define MOTOR_LEFT_TRIM_PCT    115
 
 // ============================================================================
 //  网络摄像头（ESP32-CAM 从机，运行 CameraWebServer）
